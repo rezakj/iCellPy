@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
+.cursor/
+*.swp
+*~
+
+# Local SODA / demo outputs
+*.soda/
+iCellR2_import/
+iCellPy_import/
+iCellR2_agg_tmp/
+*.h5
+!tests/**/*.h5

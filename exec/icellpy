@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# icellpy — bash front-end (SODA path in, Python in the background)
+# Usage: icellpy <command> [options]
+#
+# Help style mirrors iCellR2 / samtools / bwa.
+
+set -euo pipefail
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "icellpy: python3 not found on PATH." >&2
+  exit 127
+fi
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+
+# Prefer the source tree next to this launcher when developing.
+export PYTHONPATH="${ROOT}/src${PYTHONPATH:+:$PYTHONPATH}"
+
+exec python3 -m icellpy "$@"
