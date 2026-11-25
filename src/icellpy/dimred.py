@@ -184,8 +184,12 @@ def run_umap(
     metric: str = "euclidean",
     seed: int = 1,
     use: str = "auto",
+    n_threads: int = 4,
 ) -> SodaObject:
-    """UMAP on PCA dims. Uses aligned_pca when that reduction exists."""
+    """UMAP on PCA dims. Uses aligned_pca when that reduction exists.
+
+    ``n_threads`` maps to umap-learn ``n_jobs`` (default 4; matches iCellR2).
+    """
     obj = as_obj(x)
     clock = ToolClock.start(obj, "run_umap")
     src_name, aligned = resolve_use(obj, "pca", use)
@@ -216,6 +220,7 @@ def run_umap(
             # spectral hangs on some umap-learn builds; random is fast/stable
             init="random",
             random_state=seed,
+            n_jobs=int(n_threads),
         )
         um = reducer.fit_transform(X)
     except Exception:
@@ -995,6 +1000,7 @@ def _knetl_unpack_umap(
     n_components: int = 2,
     min_dist: float = 0.01,
     spread: float = 1.0,
+    n_threads: int = 4,
 ) -> np.ndarray:
     """UMAP on scaled 2D layout with classic run.umap defaults (n_neighbors=15, seed 0)."""
     try:
@@ -1012,6 +1018,7 @@ def _knetl_unpack_umap(
         metric="euclidean",
         init="random",
         random_state=0,
+        n_jobs=int(n_threads),
     ).fit_transform(lay2)
 
 
@@ -1030,11 +1037,13 @@ def run_knetl(
     min_dist: float = 0.01,
     spread: float = 1.0,
     n_components: int = 2,
+    n_threads: int = 4,
     seed: int = 1,
     max_graph_edges: int = 2_000_000,
 ) -> SodaObject:
     """KNetL map matching iCellR2 / classic: dist → igraph layout → optional UMAP unpack.
 
+    ``n_threads`` maps to umap-learn ``n_jobs`` on UMAP unpack (default 4).
     Writes ``reductions/knetl`` or ``reductions/aligned_knetl`` when source is aligned.
     """
     obj = as_obj(x)
@@ -1090,7 +1099,11 @@ def run_knetl(
             lay = PCA(n_components=ncomp, random_state=0).fit_transform(lay2)
         else:
             lay = _knetl_unpack_umap(
-                lay2, n_components=int(n_components), min_dist=min_dist, spread=spread
+                lay2,
+                n_components=int(n_components),
+                min_dist=min_dist,
+                spread=spread,
+                n_threads=int(n_threads),
             )
     else:
         lay = lay2
