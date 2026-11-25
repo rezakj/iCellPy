@@ -21,6 +21,8 @@ NormMethod = Literal[
 
 
 def _load_counts_handles(obj: SodaObject, modality: str, assay_name: str):
+    from .object_utils import assay_h5_paths
+
     mod = obj.modalities.get(modality) or {}
     assays = mod.get("assays") or {}
     info = assays.get(assay_name)
@@ -29,10 +31,19 @@ def _load_counts_handles(obj: SodaObject, modality: str, assay_name: str):
             raise KeyError(f"No assays for modality {modality}")
         assay_name = next(iter(assays))
         info = assays[assay_name]
-    paths = info.get("paths") or ([] if not info.get("path") else [info["path"]])
+    paths = [str(p) for p in assay_h5_paths(obj, modality, assay_name)]
+    if not paths:
+        paths = info.get("paths") or ([] if not info.get("path") else [info["path"]])
     if not paths:
         root = obj.root / "modalities" / modality / "assays" / assay_name
         paths = [str(p) for p in root.rglob("*.h5")]
+        for ptr in root.rglob("tenx_pointer.json"):
+            try:
+                from .io_h5 import resolve_tenx_source
+
+                paths.append(str(resolve_tenx_source(ptr)))
+            except FileNotFoundError:
+                pass
     if not paths:
         raise FileNotFoundError(f"No HDF5 assays found for {modality}/{assay_name}")
     return paths, assay_name
@@ -273,18 +284,53 @@ def norm_data(
     if merge is None:
         merge = len(paths) > 1
 
-    merged, all_feats, all_cells = _merge_counts(
-        obj, paths, use_cell_data=use_cell_data
+    # Lazy + library-size methods: size factors from QC UMIs (no full matrix load)
+    lazy_from_qc = (
+        not materialize
+        and norm_method in ("global.glsf", "rpm", "LogNormalize", "no.norm")
+        and use_cell_data
+        and not obj.cell_data.empty
+        and "cell_id" in obj.cell_data.columns
+        and (norm_method == "no.norm" or "UMIs" in obj.cell_data.columns)
     )
-    sf, lib_src = _compute_size_factors(
-        merged,
-        norm_method=norm_method,
-        top_rank=top_rank,
-        rpm_factor=rpm_factor,
-        scale_factor=scale_factor,
-        cell_ids=list(all_cells),
-        cell_data=obj.cell_data,
-    )
+    merged = None
+    if lazy_from_qc:
+        all_cells = obj.cell_data["cell_id"].astype(str).tolist()
+        # Feature count from feature_data when present
+        fd = obj.root / "metadata" / f"{modality}_feature_data.tsv"
+        if fd.is_file():
+            all_feats = pd.read_csv(fd, sep="\t")["feature_id"].astype(str).tolist()
+        else:
+            all_feats = []
+        n = len(all_cells)
+        if norm_method == "no.norm":
+            sf = np.ones(n, dtype=float)
+            lib_src = "none"
+        else:
+            umi = _library_sizes_from_qc(all_cells, obj.cell_data)
+            if umi is None:
+                lazy_from_qc = False
+            else:
+                if norm_method == "rpm":
+                    sf = umi / float(rpm_factor)
+                elif norm_method == "LogNormalize":
+                    sf = umi / float(scale_factor)
+                else:
+                    sf = umi / umi.mean()
+                lib_src = "UMIs"
+    if not lazy_from_qc:
+        merged, all_feats, all_cells = _merge_counts(
+            obj, paths, use_cell_data=use_cell_data
+        )
+        sf, lib_src = _compute_size_factors(
+            merged,
+            norm_method=norm_method,
+            top_rank=top_rank,
+            rpm_factor=rpm_factor,
+            scale_factor=scale_factor,
+            cell_ids=list(all_cells),
+            cell_data=obj.cell_data,
+        )
 
     dest_dir = obj.root / "modalities" / modality / "assays" / new_assay_name
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +341,23 @@ def norm_data(
 
     dest = None
     if materialize:
+        if merged is None:
+            merged, all_feats, all_cells = _merge_counts(
+                obj, paths, use_cell_data=use_cell_data
+            )
+            sf, lib_src = _compute_size_factors(
+                merged,
+                norm_method=norm_method,
+                top_rank=top_rank,
+                rpm_factor=rpm_factor,
+                scale_factor=scale_factor,
+                cell_ids=list(all_cells),
+                cell_data=obj.cell_data,
+            )
+            sf_df = pd.DataFrame(
+                {"cell_id": list(all_cells), "size_factor": np.asarray(sf).ravel()}
+            )
+            sf_df.to_csv(sf_path, sep="\t", index=False)
         if norm_method == "no.norm":
             out = merged
         else:
@@ -326,7 +389,7 @@ def norm_data(
         stale = dest_dir / "assay_source.h5"
         if stale.is_file() and overwrite:
             stale.unlink()
-        clock.n_cells = int(merged.shape[1])
+        clock.n_cells = int(len(all_cells) if merged is None else merged.shape[1])
         shape_note = f"{len(all_feats)}x{len(all_cells)} (lazy)"
         assay_entry = {
             "active": True,

@@ -101,3 +101,48 @@ def test_make_obj_overwrite_sample(tmp_path: Path):
     obj3 = ic.make_obj(sample, out_dir=out, project_name="e18_20k", overwrite=True)
     assert obj3.n_cells == 3
     assert (tmp_path / "e18_20k.soda" / "soda.json").is_file()
+
+
+def test_tenx_pointer_copy_raw_false(tmp_path: Path, monkeypatch):
+    """load10x virtual + make_obj(copy_raw=False) must not copy the H5."""
+    from icellpy.io_h5 import write_tenx_hdf5
+
+    monkeypatch.chdir(tmp_path)
+    mat = sparse.csc_matrix(
+        np.array([[1, 0, 2, 0], [0, 3, 0, 1], [4, 0, 5, 2]], dtype=np.float32)
+    )
+    src = tmp_path / "raw_tenx.h5"
+    write_tenx_hdf5(
+        mat,
+        src,
+        feature_ids=["g1", "g2", "g3"],
+        cell_ids=["c1", "c2", "c3", "c4"],
+        overwrite=True,
+    )
+    sample = ic.load10x(src, sample_id="brain", output="virtual", overwrite=True)
+    assert sample.handle is not None
+    assert sample.handle.backend == "tenx_h5"
+    assert Path(sample.handle.path).resolve() == src.resolve()
+    assert sample.n_cells == 4
+
+    obj = ic.make_obj(
+        sample,
+        out_dir=tmp_path / "brain",
+        project_name="brain",
+        copy_raw=False,
+        overwrite=True,
+    )
+    soda = tmp_path / "brain.soda"
+    ptr = soda / "modalities" / "rna" / "assays" / "counts" / "brain" / "tenx_pointer.json"
+    local_h5 = soda / "modalities" / "rna" / "assays" / "counts" / "brain" / "brain.h5"
+    assert ptr.is_file()
+    assert not local_h5.exists()
+    assert obj.n_cells == 4
+
+    obj = ic.qc_stats(obj, chunk_size=2)
+    assert "UMIs" in obj.cell_data.columns
+    assert obj.cell_data["UMIs"].notna().all()
+    obj = ic.cell_filter(obj, min_genes=1, min_umis=1)
+    obj = ic.norm_data(obj, materialize=False, overwrite=True)
+    assert (soda / "modalities" / "rna" / "assays" / "data" / "size_factors.tsv").is_file()
+    assert not (soda / "modalities" / "rna" / "assays" / "data" / "assay_source.h5").is_file()

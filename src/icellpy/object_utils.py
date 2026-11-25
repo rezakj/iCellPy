@@ -99,6 +99,7 @@ def log_cmd(
 
 
 def assay_h5_paths(obj: SodaObject, modality: str = "rna", assay_name: str | None = None) -> list[Path]:
+    from .io_h5 import resolve_tenx_source
     from .lazy_norm import assay_is_lazy_norm, lazy_source_assay
 
     modality = modality.lower()
@@ -126,16 +127,44 @@ def assay_h5_paths(obj: SodaObject, modality: str = "rna", assay_name: str | Non
                 paths = [src]
             else:
                 paths = sorted(root.rglob("*.h5")) + sorted(root.rglob("*.hdf5"))
+                # Pointer-only samples (no local H5)
+                for ptr in sorted(root.rglob("tenx_pointer.json")):
+                    try:
+                        paths.append(resolve_tenx_source(ptr))
+                    except FileNotFoundError:
+                        pass
                 # de-dupe by resolved path
                 seen = set()
                 uniq = []
                 for p in paths:
-                    rp = p.resolve()
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
                     if rp in seen:
                         continue
                     seen.add(rp)
                     uniq.append(p)
                 paths = uniq
+    # Resolve pointers / missing local copies to external tenx sources
+    resolved: list[Path] = []
+    seen_r: set = set()
+    for p in paths:
+        try:
+            if p.is_file():
+                rp = p.resolve()
+            else:
+                # sample dir or missing local h5 beside a pointer
+                cand = p if p.is_dir() else p.parent
+                rp = resolve_tenx_source(cand if (cand / "tenx_pointer.json").is_file() else p)
+                rp = rp.resolve()
+        except (OSError, FileNotFoundError):
+            continue
+        if rp in seen_r:
+            continue
+        seen_r.add(rp)
+        resolved.append(rp)
+    paths = resolved
     # also try data
     if not paths and assay_name != "data":
         return assay_h5_paths(obj, modality, "data") if (obj.root / "modalities" / modality / "assays" / "data").exists() else []

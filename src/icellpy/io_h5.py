@@ -145,12 +145,104 @@ def write_tenx_hdf5(
     )
 
 
+def peek_tenx_h5(
+    path: str | Path,
+    *,
+    feature_field: str = "name",
+) -> tuple[list[str], list[str], tuple[int, int]]:
+    """Read feature / barcode ids from a 10x H5 without loading the matrix."""
+    path = Path(path)
+    with h5py.File(path, "r") as h5:
+        if "matrix" not in h5:
+            raise KeyError(f"No matrix group in {path}")
+        g = h5["matrix"]
+        shape = tuple(int(x) for x in g["shape"][:])
+        barcodes = _decode_str_array(g["barcodes"][:], shape[1], "c")
+        fg = g["features"]
+        key = feature_field if feature_field in fg else ("name" if "name" in fg else "id")
+        features = _decode_str_array(fg[key][:], shape[0], "f")
+    return features, barcodes, shape
+
+
+def resolve_tenx_source(path: str | Path) -> Path:
+    """If ``path`` is a SODA sample dir or pointer JSON, return the real 10x H5."""
+    p = Path(path)
+    if p.is_file() and p.name == "tenx_pointer.json":
+        import json
+
+        meta = json.loads(p.read_text())
+        src = Path(meta["source"])
+        if not src.is_file():
+            raise FileNotFoundError(f"tenx_pointer source missing: {src}")
+        return src
+    if p.is_dir():
+        ptr = p / "tenx_pointer.json"
+        if ptr.is_file():
+            return resolve_tenx_source(ptr)
+        for name in (f"{p.name}.h5", "assay_source.h5"):
+            cand = p / name
+            if cand.is_file():
+                return cand
+        h5s = sorted(p.glob("*.h5")) + sorted(p.glob("*.hdf5"))
+        if h5s:
+            return h5s[0]
+    if p.is_file():
+        # Sibling pointer wins when the local h5 is absent / was never copied
+        ptr = p.parent / "tenx_pointer.json"
+        if not p.exists() and ptr.is_file():
+            return resolve_tenx_source(ptr)
+        if p.exists():
+            return p
+        if ptr.is_file():
+            return resolve_tenx_source(ptr)
+    raise FileNotFoundError(f"No tenx H5 / pointer at {path}")
+
+
+def iter_tenx_col_chunks(
+    path: str | Path,
+    *,
+    chunk_size: int = 200_000,
+    group: str = "matrix",
+):
+    """Yield ``(start, end, csc_block)`` column chunks from a 10x H5 (0-based)."""
+    path = resolve_tenx_source(path)
+    chunk_size = max(1, int(chunk_size))
+    with h5py.File(path, "r") as h5:
+        g = h5[group]
+        indptr = np.asarray(g["indptr"][:], dtype=np.int64)
+        n_cells = int(len(indptr) - 1)
+        n_genes = int(g["shape"][0]) if "shape" in g else int(np.max(g["indices"]) + 1)
+        data_ds = g["data"]
+        indices_ds = g["indices"]
+        for start in range(0, n_cells, chunk_size):
+            end = min(start + chunk_size, n_cells)
+            p0 = int(indptr[start])
+            p1 = int(indptr[end])
+            data = np.asarray(data_ds[p0:p1])
+            indices = np.asarray(indices_ds[p0:p1], dtype=np.int32)
+            local_ptr = np.asarray(indptr[start : end + 1] - p0, dtype=np.int64)
+            block = sparse.csc_matrix(
+                (data, indices, local_ptr), shape=(n_genes, end - start)
+            )
+            yield start, end, block
+
+
 def read_csc_hdf5(
     path: str | Path,
     group: str | None = None,
 ) -> tuple[sparse.csc_matrix, list[str], list[str]]:
     """Read CSC / 10x assay. Accepts iCellR2_csc_v1 and SciPy-style layouts."""
     path = Path(path)
+    # Pointer-only SODA sample: follow tenx_pointer.json to the external H5
+    if not path.is_file():
+        path = resolve_tenx_source(path)
+    elif path.name == "tenx_pointer.json":
+        path = resolve_tenx_source(path)
+    else:
+        ptr = path.parent / "tenx_pointer.json"
+        # Prefer local file when present; else follow pointer
+        if not path.exists() and ptr.is_file():
+            path = resolve_tenx_source(ptr)
     with h5py.File(path, "r") as h5:
         if group is None:
             if "counts" in h5:

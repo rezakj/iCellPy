@@ -29,6 +29,113 @@ from .soda import SodaObject
 Transform = Literal["auto", "none", "log2p1", "log1p"]
 
 
+def _variable_matrix_stream(
+    obj: SodaObject,
+    modality: str,
+    assay_name: str,
+    genes: list[str],
+    *,
+    chunk_size: int = 200_000,
+):
+    """Stream HVG rows from on-disk assays (keeps full counts out of RAM)."""
+    from scipy import sparse
+
+    from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
+    from .lazy_norm import assay_is_lazy_norm, assay_size_factors, scale_cols_by_sf
+    from .object_utils import assay_h5_paths
+    from .types import clean_name
+
+    requested = assay_name
+    src_assay = assay_name
+    apply_lazy = assay_is_lazy_norm(obj, modality, assay_name)
+    if apply_lazy:
+        from .lazy_norm import lazy_source_assay
+
+        src_assay = lazy_source_assay(obj, modality, assay_name)
+    paths = assay_h5_paths(obj, modality, src_assay)
+    if not paths:
+        raise FileNotFoundError(f"No assay HDF5 for {modality}/{src_assay}")
+
+    keep = None
+    if not obj.cell_data.empty and "cell_id" in obj.cell_data.columns:
+        keep = set(obj.cell_data["cell_id"].astype(str))
+    sf = assay_size_factors(obj, modality, requested) if apply_lazy else None
+
+    blocks: list = []
+    cells_all: list[str] = []
+    feats_out: list[str] | None = None
+
+    for p in paths:
+        src = resolve_tenx_source(p)
+        feats, barcodes, _ = peek_tenx_h5(src)
+        feats = [clean_name(f) for f in feats]
+        barcodes = [clean_name(c) for c in barcodes]
+        fmap = {f: i for i, f in enumerate(feats)}
+        row_idx = [fmap[g] for g in genes if g in fmap]
+        if not row_idx:
+            continue
+        feat_use = [feats[i] for i in row_idx]
+        if feats_out is None:
+            feats_out = feat_use
+        elif feat_use != feats_out:
+            # align to feats_out order
+            remap = {f: i for i, f in enumerate(feat_use)}
+            order = [remap[f] for f in feats_out if f in remap]
+            row_idx = [row_idx[i] for i in order]
+            feat_use = feats_out
+
+        sample_id = src.stem
+        counts_root = obj.root / "modalities" / modality / "assays" / "counts"
+        if counts_root.is_dir():
+            for sub in counts_root.iterdir():
+                if not sub.is_dir():
+                    continue
+                ptr = sub / "tenx_pointer.json"
+                local = sub / f"{sub.name}.h5"
+                try:
+                    if ptr.is_file() and resolve_tenx_source(ptr).resolve() == src.resolve():
+                        sample_id = sub.name
+                        break
+                    if local.is_file() and local.resolve() == src.resolve():
+                        sample_id = sub.name
+                        break
+                except FileNotFoundError:
+                    continue
+        pref = [f"{sample_id}_{c}" for c in barcodes]
+        if keep is not None:
+            n_pref = sum(1 for c in pref if c in keep)
+            n_raw = sum(1 for c in barcodes if c in keep)
+            ids = pref if n_pref >= n_raw else list(barcodes)
+            keep_idx = [i for i, c in enumerate(ids) if c in keep]
+        else:
+            ids = pref
+            keep_idx = list(range(len(ids)))
+        keep_set = set(keep_idx)
+
+        parts = []
+        part_cells: list[str] = []
+        for start, end, block in iter_tenx_col_chunks(src, chunk_size=chunk_size):
+            local = [i for i in range(start, end) if i in keep_set]
+            if not local:
+                continue
+            cols = [i - start for i in local]
+            sub = block[row_idx, :][:, cols].tocsc()
+            parts.append(sub)
+            part_cells.extend(ids[i] for i in local)
+        if not parts:
+            continue
+        mat = sparse.hstack(parts, format="csc") if len(parts) > 1 else parts[0]
+        if sf:
+            mat = scale_cols_by_sf(mat, part_cells, sf)
+        blocks.append(mat.tocsc())
+        cells_all.extend(part_cells)
+
+    if not blocks or feats_out is None:
+        raise RuntimeError("No HVG matrix accumulated for PCA")
+    merged = sparse.hstack(blocks, format="csc") if len(blocks) > 1 else blocks[0]
+    return merged.tocsc(), feats_out, cells_all
+
+
 def _variable_matrix(
     obj: SodaObject,
     modality: str,
@@ -38,6 +145,16 @@ def _variable_matrix(
 ):
     """Load assay, subset to gene model, return features×cells sparse + ids."""
     requested = assay_name or "data"
+    genes = load_gene_model(obj, modality)
+    # Prefer streaming HVG extraction for large on-disk assays
+    if genes:
+        try:
+            mat, feats, cells = _variable_matrix_stream(
+                obj, modality, requested, genes
+            )
+            return mat.tocsc(), feats, cells, resolve_transform(transform, requested)
+        except Exception:
+            pass
     mat, feats, cells = load_assay_matrix(
         obj,
         modality,
@@ -45,7 +162,6 @@ def _variable_matrix(
         use_cell_data=True,
         apply_lazy_norm=True,
     )
-    genes = load_gene_model(obj, modality)
     if genes:
         fmap = {f: i for i, f in enumerate(feats)}
         rows = [fmap[g] for g in genes if g in fmap]
@@ -184,8 +300,16 @@ def run_umap(
     metric: str = "euclidean",
     seed: int = 1,
     use: str = "auto",
+    use_sketch: bool = False,
+    max_cells_direct: int = 5_000_000,
 ) -> SodaObject:
-    """UMAP on PCA dims. Uses aligned_pca when that reduction exists."""
+    """UMAP on PCA dims. Uses aligned_pca when that reduction exists.
+
+    ``use_sketch`` matches iCellR2: when True and ``n_cells`` exceeds
+    ``max_cells_direct``, fit on a random subset then (currently) still
+    embed all cells via a fresh transform on the fit. Below the threshold,
+    sketch is ignored and every cell is fit directly (same as R).
+    """
     obj = as_obj(x)
     clock = ToolClock.start(obj, "run_umap")
     src_name, aligned = resolve_use(obj, "pca", use)
@@ -203,6 +327,12 @@ def run_umap(
         dims = list(range(1, min(opt, emb.shape[1]) + 1))
     cols = [d - 1 for d in dims if 1 <= d <= emb.shape[1]]
     X = emb[:, cols]
+    n = X.shape[0]
+    sketch_mode = bool(use_sketch) and n > int(max_cells_direct)
+    fit_idx = None
+    if sketch_mode:
+        rng = np.random.default_rng(seed)
+        fit_idx = np.sort(rng.choice(n, size=int(max_cells_direct), replace=False))
 
     try:
         import umap
@@ -217,7 +347,11 @@ def run_umap(
             init="random",
             random_state=seed,
         )
-        um = reducer.fit_transform(X)
+        if fit_idx is not None:
+            reducer.fit(X[fit_idx])
+            um = reducer.transform(X)
+        else:
+            um = reducer.fit_transform(X)
     except Exception:
         from sklearn.manifold import TSNE
 
@@ -226,6 +360,7 @@ def run_umap(
             random_state=seed,
             perplexity=min(30, max(5, len(cells) // 4)),
         ).fit_transform(X)
+        sketch_mode = False
 
     red_dir = obj.root / "reductions" / out_name
     red_dir.mkdir(parents=True, exist_ok=True)
@@ -246,6 +381,9 @@ def run_umap(
             "min_dist": min_dist,
             "spread": spread,
             "seed": seed,
+            "sketch_mode": sketch_mode,
+            "n_fit_cells": int(len(fit_idx) if fit_idx is not None else n),
+            "n_cells": int(n),
             "paths": {"embeddings": str(emb_path), "model": None},
         },
         meta_path,
