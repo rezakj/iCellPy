@@ -68,29 +68,12 @@ def qc_stats(
     if not paths:
         raise FileNotFoundError(f"No assay HDF5 for modality={modality} assay={assay}")
 
+    from .object_utils import resolve_assay_sample_id
+
     parts: list[pd.DataFrame] = []
     for p in paths:
         src = resolve_tenx_source(p)
-        # Prefer sample id from SODA layout .../assays/counts/<sample>/<file>
-        sample_id = None
-        try:
-            # path may be external; sample folder is under SODA when pointer used
-            assay_root = obj.root / "modalities" / modality / "assays" / assay
-            if assay_root.is_dir():
-                for sub in assay_root.iterdir():
-                    if not sub.is_dir():
-                        continue
-                    ptr = sub / "tenx_pointer.json"
-                    local = sub / f"{sub.name}.h5"
-                    if (ptr.is_file() and resolve_tenx_source(ptr) == src.resolve()) or (
-                        local.is_file() and local.resolve() == src.resolve()
-                    ):
-                        sample_id = sub.name
-                        break
-            if sample_id is None:
-                sample_id = src.stem
-        except Exception:
-            sample_id = src.stem
+        sample_id = resolve_assay_sample_id(obj, modality, src, assay)
         parts.append(
             _qc_from_chunks(
                 src,
@@ -191,6 +174,13 @@ def cell_filter(
     kept = obj.cell_data["cell_id"].astype(str).tolist()
     clock.n_cells = len(kept)
     (filt / "kept_cell_ids.tsv").write_text("\n".join(kept) + ("\n" if kept else ""))
+    # Keep lazy-norm size factors aligned with filtered cell_data
+    try:
+        from .lazy_norm import subset_size_factors_to_cells
+
+        subset_size_factors_to_cells(obj, "rna", kept)
+    except Exception:
+        pass
     clock.finish(
         f"kept={obj.n_cells}/{n0}",
         arguments={

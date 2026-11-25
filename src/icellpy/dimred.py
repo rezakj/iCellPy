@@ -29,7 +29,7 @@ from .soda import SodaObject
 Transform = Literal["auto", "none", "log2p1", "log1p"]
 
 
-def _variable_matrix_stream(
+def _iter_hvg_chunks(
     obj: SodaObject,
     modality: str,
     assay_name: str,
@@ -37,12 +37,10 @@ def _variable_matrix_stream(
     *,
     chunk_size: int = 200_000,
 ):
-    """Stream HVG rows from on-disk assays (keeps full counts out of RAM)."""
-    from scipy import sparse
-
+    """Yield ``(features×cells CSC, cell_ids, feats)`` HVG chunks from disk."""
     from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
     from .lazy_norm import assay_is_lazy_norm, assay_size_factors, scale_cols_by_sf
-    from .object_utils import assay_h5_paths
+    from .object_utils import assay_h5_paths, resolve_assay_sample_id
     from .types import clean_name
 
     requested = assay_name
@@ -61,15 +59,23 @@ def _variable_matrix_stream(
         keep = set(obj.cell_data["cell_id"].astype(str))
     sf = assay_size_factors(obj, modality, requested) if apply_lazy else None
 
-    blocks: list = []
-    cells_all: list[str] = []
     feats_out: list[str] | None = None
+
+    from .io_h5 import read_csc_hdf5
 
     for p in paths:
         src = resolve_tenx_source(p)
-        feats, barcodes, _ = peek_tenx_h5(src)
+        tenx = True
+        try:
+            feats, barcodes, _ = peek_tenx_h5(src)
+        except Exception:
+            # Materialized CSC assay_source.h5 (not 10x layout)
+            tenx = False
+            mat_full, feats, barcodes = read_csc_hdf5(src)
         feats = [clean_name(f) for f in feats]
-        barcodes = [clean_name(c) for c in barcodes]
+        # Keep barcode strings as stored (clean_name turns "_" → "." and breaks
+        # matches against cell_data / size_factors).
+        barcodes = [str(c) for c in barcodes]
         fmap = {f: i for i, f in enumerate(feats)}
         row_idx = [fmap[g] for g in genes if g in fmap]
         if not row_idx:
@@ -78,29 +84,12 @@ def _variable_matrix_stream(
         if feats_out is None:
             feats_out = feat_use
         elif feat_use != feats_out:
-            # align to feats_out order
             remap = {f: i for i, f in enumerate(feat_use)}
             order = [remap[f] for f in feats_out if f in remap]
             row_idx = [row_idx[i] for i in order]
             feat_use = feats_out
 
-        sample_id = src.stem
-        counts_root = obj.root / "modalities" / modality / "assays" / "counts"
-        if counts_root.is_dir():
-            for sub in counts_root.iterdir():
-                if not sub.is_dir():
-                    continue
-                ptr = sub / "tenx_pointer.json"
-                local = sub / f"{sub.name}.h5"
-                try:
-                    if ptr.is_file() and resolve_tenx_source(ptr).resolve() == src.resolve():
-                        sample_id = sub.name
-                        break
-                    if local.is_file() and local.resolve() == src.resolve():
-                        sample_id = sub.name
-                        break
-                except FileNotFoundError:
-                    continue
+        sample_id = resolve_assay_sample_id(obj, modality, src, src_assay)
         pref = [f"{sample_id}_{c}" for c in barcodes]
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
@@ -112,28 +101,250 @@ def _variable_matrix_stream(
             keep_idx = list(range(len(ids)))
         keep_set = set(keep_idx)
 
-        parts = []
-        part_cells: list[str] = []
+        if not tenx:
+            # Materialized CSC often stores global cell_ids already (S1_c0).
+            if keep is not None:
+                n_raw = sum(1 for c in barcodes if c in keep)
+                n_pref = sum(1 for c in pref if c in keep)
+                ids = list(barcodes) if n_raw >= n_pref else pref
+                keep_idx = [i for i, c in enumerate(ids) if c in keep]
+                keep_set = set(keep_idx)
+            else:
+                ids = list(barcodes)
+                keep_set = set(range(len(ids)))
+            n_cells = mat_full.shape[1]
+            for start in range(0, n_cells, chunk_size):
+                end = min(start + chunk_size, n_cells)
+                local = [i for i in range(start, end) if i in keep_set]
+                if not local:
+                    continue
+                sub = mat_full[row_idx, :][:, local].tocsc()
+                part_cells = [ids[i] for i in local]
+                if sf:
+                    sub = scale_cols_by_sf(sub, part_cells, sf)
+                yield sub.tocsc(), part_cells, list(feats_out)
+            continue
+
         for start, end, block in iter_tenx_col_chunks(src, chunk_size=chunk_size):
             local = [i for i in range(start, end) if i in keep_set]
             if not local:
                 continue
             cols = [i - start for i in local]
             sub = block[row_idx, :][:, cols].tocsc()
-            parts.append(sub)
-            part_cells.extend(ids[i] for i in local)
-        if not parts:
-            continue
-        mat = sparse.hstack(parts, format="csc") if len(parts) > 1 else parts[0]
-        if sf:
-            mat = scale_cols_by_sf(mat, part_cells, sf)
-        blocks.append(mat.tocsc())
-        cells_all.extend(part_cells)
+            part_cells = [ids[i] for i in local]
+            if sf:
+                sub = scale_cols_by_sf(sub, part_cells, sf)
+            yield sub.tocsc(), part_cells, list(feats_out)
 
+
+def _variable_matrix_stream(
+    obj: SodaObject,
+    modality: str,
+    assay_name: str,
+    genes: list[str],
+    *,
+    chunk_size: int = 200_000,
+):
+    """Stream HVG rows from on-disk assays (keeps full counts out of RAM)."""
+    from scipy import sparse
+
+    blocks: list = []
+    cells_all: list[str] = []
+    feats_out: list[str] | None = None
+    for mat, part_cells, feats in _iter_hvg_chunks(
+        obj, modality, assay_name, genes, chunk_size=chunk_size
+    ):
+        blocks.append(mat)
+        cells_all.extend(part_cells)
+        feats_out = feats
     if not blocks or feats_out is None:
         raise RuntimeError("No HVG matrix accumulated for PCA")
     merged = sparse.hstack(blocks, format="csc") if len(blocks) > 1 else blocks[0]
     return merged.tocsc(), feats_out, cells_all
+
+
+def _pca_cov_from_blocks(
+    blocks,
+    *,
+    npcs: int,
+    center: bool,
+    scale: bool,
+    tf: str,
+    chunk_size: int = 50_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str]]:
+    """Covariance PCA from an iterator of ``(feat×cell CSC, cell_ids, feats)``."""
+    feats: list[str] | None = None
+    cells_all: list[str] = []
+    sum_g: np.ndarray | None = None
+    sumsq_g: np.ndarray | None = None
+    n_cells = 0
+    cached: list[tuple] = []
+
+    for block, part_cells, feat_use in blocks:
+        cached.append((block, part_cells, feat_use))
+        if feats is None:
+            feats = list(feat_use)
+            p0 = len(feats)
+            sum_g = np.zeros(p0, dtype=np.float64)
+            sumsq_g = np.zeros(p0, dtype=np.float64)
+        elif list(feat_use) != feats:
+            raise ValueError("HVG feature order changed between PCA chunks.")
+        x = transform_sparse(block, tf)  # type: ignore[arg-type]
+        dens = np.asarray(x.toarray(), dtype=np.float64)
+        dens = np.nan_to_num(dens, nan=0.0, posinf=0.0, neginf=0.0)
+        assert sum_g is not None and sumsq_g is not None
+        sum_g += dens.sum(axis=1)
+        sumsq_g += np.square(dens, dtype=np.float64).sum(axis=1)
+        cells_all.extend(part_cells)
+        n_cells += dens.shape[1]
+
+    if feats is None or sum_g is None or sumsq_g is None or n_cells < 2:
+        raise RuntimeError("Covariance PCA: no cells streamed.")
+
+    p = len(feats)
+    n = float(n_cells)
+    cm = (sum_g / n) if center else np.zeros(p, dtype=np.float64)
+    if scale:
+        sds = np.sqrt(np.maximum(0.0, (sumsq_g - n * cm * cm) / max(n - 1.0, 1.0)))
+    else:
+        sds = np.ones(p, dtype=np.float64)
+    sds[~np.isfinite(sds) | (sds < 1e-8)] = 1.0
+
+    var0 = (sumsq_g - n * (sum_g / n) * (sum_g / n)) / max(n - 1.0, 1.0)
+    keep = np.where(np.isfinite(var0) & (var0 > 1e-8))[0]
+    if keep.size < 2:
+        raise RuntimeError(
+            f"Fewer than 2 variable features for covariance PCA (n_features={p})."
+        )
+    if keep.size < p:
+        feats = [feats[i] for i in keep]
+        cm = cm[keep]
+        sds = sds[keep]
+        p = len(feats)
+        remapped = []
+        for block, part_cells, feat_use in cached:
+            fmap = {f: i for i, f in enumerate(feat_use)}
+            rows = [fmap[f] for f in feats if f in fmap]
+            remapped.append((block[rows, :], part_cells, feats))
+        cached = remapped
+
+    npcs = int(min(npcs, max(1, p - 1), max(1, n_cells - 1)))
+    S = np.zeros((p, p), dtype=np.float64)
+    for block, _part_cells, feat_use in cached:
+        if list(feat_use) != feats:
+            fmap = {f: i for i, f in enumerate(feat_use)}
+            rows = [fmap[f] for f in feats]
+            block = block[rows, :]
+        x = transform_sparse(block, tf)  # type: ignore[arg-type]
+        dens = np.asarray(x.toarray(), dtype=np.float64)
+        dens = np.nan_to_num(dens, nan=0.0, posinf=0.0, neginf=0.0)
+        if center:
+            dens = dens - cm[:, None]
+        if scale:
+            dens = dens / sds[:, None]
+        dens = np.nan_to_num(dens, nan=0.0, posinf=0.0, neginf=0.0)
+        dens = np.clip(dens, -1.0e6, 1.0e6)
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            S += dens @ dens.T
+        S = np.nan_to_num(S, nan=0.0, posinf=0.0, neginf=0.0)
+
+    C = S / max(n - 1.0, 1.0)
+    C = np.nan_to_num(C, nan=0.0, posinf=0.0, neginf=0.0)
+    evals, evecs = np.linalg.eigh(C)
+    order = np.argsort(evals)[::-1]
+    evals = evals[order]
+    evecs = evecs[:, order]
+    k = int(min(npcs, int(np.sum(evals > 1e-12)), p))
+    if k < 1:
+        raise RuntimeError("Covariance PCA produced no positive eigenvalues.")
+    loadings = np.asarray(evecs[:, :k], dtype=np.float64)
+    stdev = np.sqrt(np.maximum(evals[:k], 0.0))
+    if not np.isfinite(loadings).all() or not np.isfinite(stdev).all():
+        raise RuntimeError("Covariance PCA produced non-finite loadings/stdev.")
+
+    R2 = loadings / sds[:, None]
+    R2 = np.nan_to_num(R2, nan=0.0, posinf=0.0, neginf=0.0)
+    offset = (cm / sds) @ loadings
+    offset = np.nan_to_num(offset, nan=0.0, posinf=0.0, neginf=0.0)
+    emb = np.empty((n_cells, k), dtype=np.float64)
+    pos = 0
+    for block, _part_cells, feat_use in cached:
+        if list(feat_use) != feats:
+            fmap = {f: i for i, f in enumerate(feat_use)}
+            rows = [fmap[f] for f in feats]
+            block = block[rows, :]
+        x = transform_sparse(block, tf)  # type: ignore[arg-type]
+        dens = np.asarray(x.toarray(), dtype=np.float64)
+        dens = np.nan_to_num(dens, nan=0.0, posinf=0.0, neginf=0.0)
+        dens = np.clip(dens, -1.0e6, 1.0e6)
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            emb_block = dens.T @ R2 - offset
+        emb_block = np.nan_to_num(emb_block, nan=0.0, posinf=0.0, neginf=0.0)
+        n_b = emb_block.shape[0]
+        emb[pos : pos + n_b, :] = emb_block
+        pos += n_b
+    if pos != n_cells:
+        raise RuntimeError(f"PCA project wrote {pos} rows but expected {n_cells}.")
+    return emb, loadings, stdev, cells_all, feats
+
+
+def _iter_sparse_col_chunks(mat, cells: list[str], feats: list[str], chunk_size: int):
+    """Yield column chunks from an in-memory features×cells matrix."""
+    n = mat.shape[1]
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        yield mat[:, start:end].tocsc(), cells[start:end], feats
+
+
+def _pca_cov_stream(
+    obj: SodaObject,
+    modality: str,
+    assay_name: str,
+    genes: list[str],
+    *,
+    npcs: int,
+    center: bool,
+    scale: bool,
+    transform: Transform,
+    chunk_size: int = 50_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str], str]:
+    """Exact out-of-core PCA via streamed p×p covariance (iCellR2 ``pca.method=cov``).
+
+    Avoids densifying cells×genes and sklearn SVD overflow on ~1M+ cells.
+    Returns ``(embeddings, loadings, stdev, cells, features, transform)``.
+    """
+    tf = resolve_transform(transform, assay_name)
+    try:
+        blocks = list(
+            _iter_hvg_chunks(
+                obj, modality, assay_name, genes, chunk_size=chunk_size
+            )
+        )
+    except Exception:
+        blocks = []
+
+    if not blocks:
+        # Materialized / non-tenx assays: load HVG sparse then chunk in RAM
+        mat, feats, cells, tf = _variable_matrix(
+            obj, modality, assay_name, transform=transform
+        )
+        if genes:
+            fmap = {f: i for i, f in enumerate(feats)}
+            rows = [fmap[g] for g in genes if g in fmap]
+            if rows:
+                mat = mat[rows, :]
+                feats = [feats[i] for i in rows]
+        blocks = list(_iter_sparse_col_chunks(mat, cells, feats, chunk_size))
+
+    emb, loadings, stdev, cells_all, feats = _pca_cov_from_blocks(
+        blocks,
+        npcs=npcs,
+        center=center,
+        scale=scale,
+        tf=tf,
+        chunk_size=chunk_size,
+    )
+    return emb, loadings, stdev, cells_all, feats, tf
 
 
 def _variable_matrix(
@@ -181,6 +392,10 @@ def run_pca(
     transform: Transform = "auto",
     center: bool = True,
     scale: bool = True,
+    pca_method: str = "auto",
+    max_features_cov: int = 5000,
+    max_cells_direct: int = 100_000,
+    chunk_size: int = 50_000,
 ) -> SodaObject:
     """PCA on gene-model features (iCellR2-compatible transform).
 
@@ -188,9 +403,11 @@ def run_pca(
     ----------
     transform
         ``auto`` → ``log2p1`` on ``data``, ``none`` on ``scale.data``.
+    pca_method
+        ``auto`` (default): streamed p×p covariance when gene-model size is
+        ``<= max_features_cov`` (same as iCellR2), else dense sklearn.
+        ``cov``: always stream covariance. ``direct``: densify + sklearn.
     """
-    from sklearn.decomposition import PCA
-
     obj = as_obj(x)
     clock = ToolClock.start(obj, "run_pca")
     modality = modality.lower()
@@ -200,35 +417,77 @@ def run_pca(
             transform = "none"
         scale = False
 
-    mat, feats, cells, tf = _variable_matrix(
-        obj,
-        modality,
-        assay_name,
-        transform=transform,
+    genes = load_gene_model(obj, modality)
+    method = (pca_method or "auto").lower()
+    n_genes = len(genes) if genes else 0
+    # Match iCellR2: gene-model-sized feature sets use streamed p×p covariance
+    # (avoids densify + sklearn overflow/divide-by-zero on ~1M+ cells).
+    use_cov = method == "cov" or (
+        method == "auto" and n_genes >= 2 and n_genes <= int(max_features_cov)
     )
+    if method == "direct":
+        use_cov = False
+
+    pca_backend = "cov"
+    if use_cov and genes:
+        try:
+            emb, loadings, stdev, cells, feats, tf = _pca_cov_stream(
+                obj,
+                modality,
+                assay_name,
+                genes,
+                npcs=npcs,
+                center=center,
+                scale=scale,
+                transform=transform,
+                chunk_size=int(chunk_size),
+            )
+            npcs = int(emb.shape[1])
+        except Exception:
+            if method == "cov":
+                raise
+            use_cov = False
+
+    if not use_cov:
+        from sklearn.decomposition import PCA
+
+        pca_backend = "direct"
+        mat, feats, cells, tf = _variable_matrix(
+            obj,
+            modality,
+            assay_name,
+            transform=transform,
+        )
+        x_sparse = transform_sparse(mat, tf)  # type: ignore[arg-type]
+        # Chunked center/scale + truncated SVD without a full cells×genes float
+        # when possible; fall back to float64 dense for small matrices only.
+        n_cells, n_feat = x_sparse.shape[1], x_sparse.shape[0]
+        npcs = int(min(npcs, max(1, n_cells - 1), n_feat))
+        if n_cells * n_feat > 50_000_000:
+            # Still too large for dense sklearn — force cov path failure message
+            raise RuntimeError(
+                f"PCA direct densify would allocate ~{n_cells}×{n_feat}; "
+                "use pca_method='cov' or a smaller gene model."
+            )
+        X = np.asarray(x_sparse.T.toarray(), dtype=np.float64)
+        X[~np.isfinite(X)] = 0.0
+        if scale:
+            mu = X.mean(axis=0)
+            sd = X.std(axis=0, ddof=1)
+            sd[~np.isfinite(sd) | (sd < 1e-8)] = 1.0
+            X = (X - mu) / sd
+        elif center:
+            X = X - X.mean(axis=0)
+        pca = PCA(n_components=npcs, random_state=seed, svd_solver="randomized")
+        emb = pca.fit_transform(X)
+        loadings = pca.components_.T  # genes × pcs
+        stdev = np.sqrt(np.maximum(pca.explained_variance_, 0.0))
+
     clock.n_cells = len(cells)
-
-    x_sparse = transform_sparse(mat, tf)  # type: ignore[arg-type]
-
-    # cells × genes dense for sklearn (HVG-sized; center/scale delayed here)
-    X = x_sparse.T.toarray()
-    if scale:
-        mu = X.mean(axis=0)
-        sd = X.std(axis=0)
-        sd[sd == 0] = 1.0
-        X = (X - mu) / sd
-    elif center:
-        X = X - X.mean(axis=0)
-
-    npcs = int(min(npcs, max(1, X.shape[0] - 1), X.shape[1]))
-    pca = PCA(n_components=npcs, random_state=seed)
-    emb = pca.fit_transform(X)
-
-    loadings = pca.components_.T  # genes × pcs
-    stdev = np.sqrt(pca.explained_variance_)
-    # knee opt.pcs: max second difference of explained variance ratio
-    evr = pca.explained_variance_ratio_
-    if len(evr) >= 3:
+    # knee opt.pcs: min second difference of explained variance (proxy)
+    if len(stdev) >= 3:
+        evr = np.square(stdev)
+        evr = evr / max(float(evr.sum()), 1e-15)
         d2 = np.diff(evr, n=2)
         opt = int(np.argmin(d2) + 2)
         opt = max(2, min(opt, npcs))
@@ -257,6 +516,7 @@ def run_pca(
             "transform": tf,
             "center": center,
             "scale": scale,
+            "pca.method": pca_backend,
             "n_cells": len(cells),
             "n_features": len(feats),
             "paths": {
@@ -275,6 +535,7 @@ def run_pca(
             "opt.pcs": opt,
             "assay": assay_name,
             "transform": tf,
+            "pca.method": pca_backend,
         },
         outputs={
             "Embeddings": str(emb_path.resolve()),
@@ -282,7 +543,7 @@ def run_pca(
         },
         banner=[
             f"PCA npcs={npcs}  ·  opt.pcs={opt}  ·  cells={len(cells):,}  ·  "
-            f"features={len(feats):,}  ·  transform={tf}"
+            f"features={len(feats):,}  ·  transform={tf}  ·  method={pca_backend}"
         ],
     )
     return reload(obj)
@@ -1023,29 +1284,18 @@ def resolve_use(obj: SodaObject, family: str = "pca", use: str = "auto") -> tupl
     return name, name.startswith("aligned_")
 
 
-def _knetl_neighbors(
+def _knetl_neighbors_full(
     X: np.ndarray,
     zoom: int,
     *,
     joint: bool = False,
     conditions: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Classic KNetL edges: full Euclidean dist, ``order(...)[2:zoom]``, weights ``D[MyOrd]``.
-
-    Weights follow the classic R linear-index form (column-major flatten), matching
-    iCellR2 ``.ic2_knetl_neighbors``.
-    """
-    X = np.asarray(X, dtype=np.float64)
-    n = X.shape[0]
-    zoom = int(zoom)
-    if zoom < 3:
-        raise ValueError("'zoom' must be >= 3 (classic neighbors are 2:zoom).")
-    if zoom >= n:
-        raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n}).")
-
-    # Pairwise Euclidean distances (cells × cells), matching stats::dist → as.matrix.
+    """Classic full Euclidean dist → ``order(...)[2:zoom]``, weights ``D[MyOrd]`` quirk."""
     from scipy.spatial.distance import cdist
 
+    X = np.asarray(X, dtype=np.float64)
+    n = X.shape[0]
     D = cdist(X, X, metric="euclidean")
     D_flat = D.ravel(order="F")  # R matrix linear indexing is column-major
 
@@ -1056,12 +1306,10 @@ def _knetl_neighbors(
         weight = np.empty(n_edges, dtype=np.float64)
         pos = 0
         for i in range(n):
-            # R: order(D[, i])[2:zoom] → 1-based; here 0-based argsort, drop self
             my_ord = np.argsort(D[:, i], kind="mergesort")[1:zoom]
             idx = slice(pos, pos + zoom - 1)
             frm[idx] = i
             to[idx] = my_ord
-            # Classic quirk: D[MyOrd] with 1-based MyOrd as linear indices
             weight[idx] = D_flat[my_ord]
             pos += zoom - 1
         return frm, to, weight
@@ -1089,6 +1337,131 @@ def _knetl_neighbors(
         np.asarray(to_l, dtype=np.int64),
         np.asarray(w_l, dtype=np.float64),
     )
+
+
+def _knetl_neighbors_fnn(
+    X: np.ndarray,
+    zoom: int,
+    *,
+    joint: bool = False,
+    conditions: np.ndarray | None = None,
+    chunk_size: int = 25_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked kNN via sklearn (no n×n distance matrix; iCellR2 FNN parity).
+
+    Neighbor indices match classic Euclidean ``order`` (ties aside). Edge
+    weights are true distances (not the classic linear-index quirk).
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    X = np.asarray(X, dtype=np.float64)
+    n = X.shape[0]
+    zoom = int(zoom)
+    chunk_size = max(1, int(chunk_size))
+    k_edge = int(zoom) - 1
+
+    if not joint:
+        nn = NearestNeighbors(
+            n_neighbors=int(zoom), metric="euclidean", algorithm="auto"
+        )
+        nn.fit(X)
+        idx = np.empty((n, k_edge), dtype=np.int64)
+        distm = np.empty((n, k_edge), dtype=np.float64)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            dists, idxs = nn.kneighbors(X[start:end], return_distance=True)
+            # Drop self (usually rank-0); keep zoom-1 neighbors
+            for r, global_i in enumerate(range(start, end)):
+                hit = idxs[r]
+                dhit = dists[r]
+                self = np.where((hit == global_i) | (dhit <= 0))[0]
+                if self.size:
+                    keep = [j for j in range(hit.size) if j != int(self[0])][:k_edge]
+                else:
+                    keep = list(range(k_edge))
+                idx[global_i] = hit[keep]
+                distm[global_i] = dhit[keep]
+        frm = np.repeat(np.arange(n, dtype=np.int64), k_edge)
+        to = idx.reshape(-1)
+        weight = distm.reshape(-1)
+        return frm, to, weight
+
+    if conditions is None or len(conditions) != n:
+        raise ValueError("'joint=True' requires a condition label per cell.")
+    conditions = np.asarray(conditions, dtype=object)
+    levels = list(dict.fromkeys(conditions.tolist()))
+    frm_parts: list[np.ndarray] = []
+    to_parts: list[np.ndarray] = []
+    w_parts: list[np.ndarray] = []
+    # One FNN fit per condition; query all cells in chunks (R get.knnx parity)
+    for lev in levels:
+        loc = np.flatnonzero(conditions == lev)
+        if loc.size < 1:
+            continue
+        k_lev = int(min(zoom, loc.size))
+        nn = NearestNeighbors(
+            n_neighbors=k_lev, metric="euclidean", algorithm="auto"
+        )
+        nn.fit(X[loc])
+        take_all = np.empty((n, k_lev), dtype=np.int64)
+        dist_all = np.empty((n, k_lev), dtype=np.float64)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            d, ix = nn.kneighbors(X[start:end], return_distance=True)
+            take_all[start:end] = loc[ix]
+            dist_all[start:end] = d
+        frm_parts.append(np.repeat(np.arange(n, dtype=np.int64), k_lev))
+        to_parts.append(take_all.reshape(-1))
+        w_parts.append(dist_all.reshape(-1))
+    return (
+        np.concatenate(frm_parts) if frm_parts else np.zeros(0, dtype=np.int64),
+        np.concatenate(to_parts) if to_parts else np.zeros(0, dtype=np.int64),
+        np.concatenate(w_parts) if w_parts else np.zeros(0, dtype=np.float64),
+    )
+
+
+def _knetl_neighbors(
+    X: np.ndarray,
+    zoom: int,
+    *,
+    joint: bool = False,
+    conditions: np.ndarray | None = None,
+    neighbor_method: str = "auto",
+    max_cells_full_dist: int = 5000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    """KNetL neighbor edges: classic full dist on small n, FNN otherwise.
+
+    ``neighbor_method``: ``auto`` | ``full`` | ``fnn``. Full n×n is OOM on
+    large data; FNN matches iCellR2 (max.cells.full.dist default 5000).
+    Returns ``(from, to, weight, method_used)``.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    n = X.shape[0]
+    zoom = int(zoom)
+    if zoom < 3:
+        raise ValueError("'zoom' must be >= 3 (classic neighbors are 2:zoom).")
+    if zoom >= n:
+        raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n}).")
+
+    method = (neighbor_method or "auto").lower()
+    if method == "auto":
+        method = "full_dist" if n <= int(max_cells_full_dist) else "fnn_chunked"
+    elif method == "full":
+        method = "full_dist"
+    elif method == "fnn":
+        method = "fnn_chunked"
+    else:
+        raise ValueError("neighbor_method must be auto, full, or fnn.")
+
+    if method == "full_dist":
+        frm, to, weight = _knetl_neighbors_full(
+            X, zoom, joint=joint, conditions=conditions
+        )
+    else:
+        frm, to, weight = _knetl_neighbors_fnn(
+            X, zoom, joint=joint, conditions=conditions
+        )
+    return frm, to, weight, method
 
 
 def _knetl_igraph_layout(frm, to, weight, cell_ids, *, dim: int = 2, seed: int = 1):
@@ -1170,8 +1543,14 @@ def run_knetl(
     n_components: int = 2,
     seed: int = 1,
     max_graph_edges: int = 2_000_000,
+    neighbor_method: str = "auto",
+    max_cells_full_dist: int = 5000,
 ) -> SodaObject:
-    """KNetL map matching iCellR2 / classic: dist → igraph layout → optional UMAP unpack.
+    """KNetL map matching iCellR2 / classic: kNN → igraph layout → optional UMAP unpack.
+
+    Neighbor search uses classic full ``dist`` only when ``n_cells`` is below
+    ``max_cells_full_dist`` (default 5000; or ``neighbor_method='full'``).
+    Larger data uses sklearn FNN (no n×n matrix), matching iCellR2 chunked FNN.
 
     Writes ``reductions/knetl`` or ``reductions/aligned_knetl`` when source is aligned.
     """
@@ -1206,12 +1585,49 @@ def run_knetl(
         cmap = dict(zip(cd["cell_id"], cd[col].astype(str)))
         conditions = np.array([cmap[c] for c in cells], dtype=object)
 
-    frm, to, weight = _knetl_neighbors(X, zoom, joint=bool(joint), conditions=conditions)
+    frm, to, weight, nn_used = _knetl_neighbors(
+        X,
+        zoom,
+        joint=bool(joint),
+        conditions=conditions,
+        neighbor_method=neighbor_method,
+        max_cells_full_dist=int(max_cells_full_dist),
+    )
     if frm.size > int(max_graph_edges):
         raise ValueError(
             f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
             "Lower zoom or raise max_graph_edges."
         )
+
+    if nn_used == "fnn_chunked":
+        try:
+            gdir = obj.root / "graphs" / "knetl"
+            gdir.mkdir(parents=True, exist_ok=True)
+            k = int(zoom) - 1
+            write_dense_h5(
+                to.reshape(n_cells, k).astype(np.float64),
+                gdir / "knn_index.h5",
+                row_ids=list(cells),
+                col_ids=[f"nn{i}" for i in range(1, k + 1)],
+            )
+            write_dense_h5(
+                weight.reshape(n_cells, k),
+                gdir / "knn_dist.h5",
+                row_ids=list(cells),
+                col_ids=[f"nn{i}" for i in range(1, k + 1)],
+            )
+            write_json(
+                {
+                    "method": nn_used,
+                    "zoom": int(zoom),
+                    "k": k,
+                    "n_cells": n_cells,
+                    "joint": bool(joint),
+                },
+                gdir / "knetl.json",
+            )
+        except Exception:
+            pass
 
     lay2, _g = _knetl_igraph_layout(frm, to, weight, cells, dim=2, seed=seed)
     # Classic scales the igraph layout before optional UMAP/PCA unpack.
@@ -1254,6 +1670,7 @@ def run_knetl(
             "n_cells": len(cells),
             "n_components": int(lay.shape[1]),
             "pipeline": "classic_layout_then_redux",
+            "neighbor_method": nn_used,
             "do_redux": bool(do_redux),
             "dim_redux": str(dim_redux),
             "paths": {"embeddings": str(ep)},
@@ -1262,13 +1679,14 @@ def run_knetl(
     )
     update_manifest_reduction(obj, modality, out_name, ep, mp)
     clock.finish(
-        msg=f"{out_name} zoom={zoom}",
+        msg=f"{out_name} zoom={zoom} nn={nn_used}",
         arguments={
             "zoom": zoom,
             "source": src_name,
             "dims": [c + 1 for c in cols],
             "joint": bool(joint),
             "do_redux": bool(do_redux),
+            "neighbor_method": nn_used,
         },
         outputs={"reduction": str(red)},
     )

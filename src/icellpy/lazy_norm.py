@@ -83,6 +83,48 @@ def lazy_source_assay(obj: Any, modality: str, assay_name: str) -> str:
     return str(src)
 
 
+def _resolve_sf_vector(
+    cell_ids: list[str],
+    size_factors: dict[str, float],
+) -> np.ndarray:
+    """Map cell_ids → size factors with barcode / sample-prefix fallbacks.
+
+    Pointer loads sometimes emit raw barcodes while SF keys are
+    ``{sample}_{barcode}`` (or the reverse). Prefer exact matches, then
+    unique barcode-suffix / raw-key matches.
+    """
+    n = len(cell_ids)
+    sf = np.full(n, np.nan, dtype=float)
+    # exact
+    for i, c in enumerate(cell_ids):
+        v = size_factors.get(c)
+        if v is not None:
+            sf[i] = float(v)
+    missing = np.where(~np.isfinite(sf) | (sf <= 0))[0]
+    if missing.size == 0:
+        return sf
+
+    # Build barcode → key index for SF keys (last "_" segment and full key)
+    by_barcode: dict[str, list[str]] = {}
+    for k in size_factors:
+        by_barcode.setdefault(k, []).append(k)
+        if "_" in k:
+            by_barcode.setdefault(k.rsplit("_", 1)[-1], []).append(k)
+
+    for i in missing.tolist():
+        c = cell_ids[i]
+        cand = by_barcode.get(c)
+        if not cand and "_" in c:
+            cand = by_barcode.get(c.rsplit("_", 1)[-1])
+        if not cand:
+            continue
+        # unique match only
+        uniq = list(dict.fromkeys(cand))
+        if len(uniq) == 1:
+            sf[i] = float(size_factors[uniq[0]])
+    return sf
+
+
 def scale_cols_by_sf(
     mat: sparse.spmatrix,
     cell_ids: list[str],
@@ -92,11 +134,51 @@ def scale_cols_by_sf(
     out = mat.tocsc().astype(np.float64, copy=False)
     if not size_factors:
         return out.tocsc()
-    sf = np.asarray([float(size_factors.get(c, np.nan)) for c in cell_ids], dtype=float)
+    sf = _resolve_sf_vector(list(cell_ids), size_factors)
     if np.any(~np.isfinite(sf) | (sf <= 0)):
         bad = int(np.sum(~np.isfinite(sf) | (sf <= 0)))
         raise ValueError(f"Missing or non-positive size factors for {bad} cells.")
     return (out @ sparse.diags(1.0 / sf)).tocsc()
+
+
+def subset_size_factors_to_cells(
+    obj: Any,
+    modality: str,
+    kept_cell_ids: list[str] | set[str],
+) -> None:
+    """Rewrite lazy-norm size_factors.tsv rows to the kept cell universe.
+
+    After ``cell_filter``, SF tables may still list dropped barcodes. Subsetting
+    keeps pointer / lazy-norm reads aligned with ``cell_data``.
+    """
+    modality = modality.lower()
+    keep = {str(c) for c in kept_cell_ids}
+    if not keep:
+        return
+    mod = (obj.modalities or {}).get(modality) or {}
+    assays = mod.get("assays") or {}
+    for aname, info in list(assays.items()):
+        if not isinstance(info, dict):
+            continue
+        agg = str(info.get("aggregation") or info.get("aggregation_type") or "")
+        path = size_factors_path(obj, modality, aname)
+        if path is None or not path.is_file():
+            continue
+        if agg and agg != "lazy_norm" and not assay_is_lazy_norm(obj, modality, aname):
+            # Still trim SF sidecar if present next to a lazy data assay
+            if aname not in ("data",) and "size_factor" not in path.name:
+                continue
+        df = pd.read_csv(path, sep="\t")
+        if df.empty:
+            continue
+        id_col = "cell_id" if "cell_id" in df.columns else df.columns[0]
+        before = len(df)
+        df = df.loc[df[id_col].astype(str).isin(keep)].copy()
+        if len(df) == before:
+            continue
+        df.to_csv(path, sep="\t", index=False)
+        info["n_cells"] = int(len(df))
+        assays[aname] = info
 
 
 def transform_sparse(

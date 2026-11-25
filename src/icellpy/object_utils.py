@@ -98,6 +98,51 @@ def log_cmd(
         f.write(f"{name} {msg}\n".rstrip() + "\n")
 
 
+def resolve_assay_sample_id(
+    obj: SodaObject,
+    modality: str,
+    src: str | Path,
+    assay_name: str | None = None,
+) -> str:
+    """Map an on-disk assay H5 (or pointer target) to the SODA sample folder name.
+
+    External 10x pointers resolve to files like ``filtered_feature_bc_matrix.h5``;
+    cell_ids / size factors use the sample folder (e.g. ``e18_brain``), not the
+    file stem. Match ``tenx_pointer.json`` / local ``<sample>.h5`` under counts
+    (and the requested assay) the same way as streamed QC / gene_stats / PCA.
+    """
+    from .io_h5 import resolve_tenx_source
+
+    modality = modality.lower()
+    try:
+        src_r = Path(src).resolve()
+    except OSError:
+        src_r = Path(src)
+    roots: list[Path] = []
+    counts_root = Path(obj.root) / "modalities" / modality / "assays" / "counts"
+    roots.append(counts_root)
+    if assay_name and assay_name not in ("counts", "data"):
+        roots.append(Path(obj.root) / "modalities" / modality / "assays" / assay_name)
+    elif assay_name == "data":
+        roots.append(Path(obj.root) / "modalities" / modality / "assays" / "data")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for sub in root.iterdir():
+            if not sub.is_dir():
+                continue
+            ptr = sub / "tenx_pointer.json"
+            local = sub / f"{sub.name}.h5"
+            try:
+                if ptr.is_file() and resolve_tenx_source(ptr).resolve() == src_r:
+                    return sub.name
+                if local.is_file() and local.resolve() == src_r:
+                    return sub.name
+            except (OSError, FileNotFoundError):
+                continue
+    return Path(src).stem
+
+
 def assay_h5_paths(obj: SodaObject, modality: str = "rna", assay_name: str | None = None) -> list[Path]:
     from .io_h5 import resolve_tenx_source
     from .lazy_norm import assay_is_lazy_norm, lazy_source_assay
@@ -184,7 +229,7 @@ def load_assay_matrix(
     For ``lazy_norm`` assays, loads the source counts and applies size factors
     when ``apply_lazy_norm`` is True (iCellR2 parity).
     """
-    from .lazy_norm import assay_is_lazy_norm, assay_size_factors, scale_cols_by_sf
+    from .lazy_norm import assay_is_lazy_norm, assay_size_factors, lazy_source_assay, scale_cols_by_sf
 
     modality = modality.lower()
     mod = obj.modalities.get(modality) or {}
@@ -193,6 +238,7 @@ def load_assay_matrix(
 
     requested = assay_name
     lazy = bool(requested and assay_is_lazy_norm(obj, modality, requested))
+    src_assay = lazy_source_assay(obj, modality, requested) if lazy else (requested or "counts")
 
     paths = assay_h5_paths(obj, modality, assay_name)
     if not paths:
@@ -216,18 +262,19 @@ def load_assay_matrix(
     cells_all: list[str] = []
     for p in paths:
         mat, feats, cells = read_csc_hdf5(p)
-        sid = p.stem
+        sid = resolve_assay_sample_id(obj, modality, p, src_assay)
         pref = [f"{sid}_{c}" for c in cells]
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
             n_raw = sum(1 for c in cells if c in keep)
             ids = pref if n_pref >= n_raw else list(cells)
             idx = [i for i, c in enumerate(ids) if c in keep]
-            if idx:
-                mat = mat[:, idx]
-                ids = [ids[i] for i in idx]
-            else:
-                ids = pref
+            if not idx:
+                # Do not silently keep every barcode when cell_data matched none
+                # (wrong sample prefix used to load all 1.3M cells + break SFs).
+                continue
+            mat = mat[:, idx]
+            ids = [ids[i] for i in idx]
         else:
             ids = pref
         if feats0 is None:
@@ -243,13 +290,19 @@ def load_assay_matrix(
         mats.append(mat.tocsc())
         cells_all.extend(ids)
 
+    if not mats:
+        raise ValueError(
+            "No assay columns matched cell_data. Check sample_id prefixes vs size factors."
+        )
+
     merged = sparse.hstack(mats, format="csc") if len(mats) > 1 else mats[0]
-    merged = merged.tocsc().astype(np.float32, copy=False)
+    # float64: float32 densify/SF scale overflows at atlas scale (~1M cells)
+    merged = merged.tocsc().astype(np.float64, copy=False)
 
     if lazy and apply_lazy_norm and requested:
         sf = assay_size_factors(obj, modality, requested)
         if sf:
-            merged = scale_cols_by_sf(merged, cells_all, sf).astype(np.float32, copy=False)
+            merged = scale_cols_by_sf(merged, cells_all, sf)
 
     return merged, list(feats0 or []), cells_all
 

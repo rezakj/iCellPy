@@ -32,7 +32,7 @@ def _gene_stats_stream(
     """Accumulate per-gene sum / sumsq / nnz over column chunks (kept cells only)."""
     from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
     from .lazy_norm import assay_size_factors
-    from .object_utils import assay_h5_paths
+    from .object_utils import assay_h5_paths, resolve_assay_sample_id
     from .types import clean_name
 
     paths = assay_h5_paths(obj, modality, assay_name)
@@ -55,31 +55,13 @@ def _gene_stats_stream(
         src = resolve_tenx_source(p)
         feats, barcodes, shape = peek_tenx_h5(src)
         feats = [clean_name(f) for f in feats]
-        barcodes = [clean_name(c) for c in barcodes]
-        # Infer sample prefix from SODA layout
-        sample_id = src.stem
-        assay_root = obj.root / "modalities" / modality / "assays" / (
-            "counts" if assay_name in ("data", "counts") else assay_name
+        barcodes = [str(c) for c in barcodes]
+        sample_id = resolve_assay_sample_id(
+            obj,
+            modality,
+            src,
+            "counts" if assay_name in ("data", "counts") else assay_name,
         )
-        # Prefer counts folder for lazy data
-        counts_root = obj.root / "modalities" / modality / "assays" / "counts"
-        for root in (counts_root, assay_root):
-            if not root.is_dir():
-                continue
-            for sub in root.iterdir():
-                if not sub.is_dir():
-                    continue
-                ptr = sub / "tenx_pointer.json"
-                local = sub / f"{sub.name}.h5"
-                try:
-                    if ptr.is_file() and resolve_tenx_source(ptr).resolve() == src.resolve():
-                        sample_id = sub.name
-                        break
-                    if local.is_file() and local.resolve() == src.resolve():
-                        sample_id = sub.name
-                        break
-                except FileNotFoundError:
-                    continue
         pref = [f"{sample_id}_{c}" for c in barcodes]
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)

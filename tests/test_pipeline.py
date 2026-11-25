@@ -146,3 +146,113 @@ def test_tenx_pointer_copy_raw_false(tmp_path: Path, monkeypatch):
     obj = ic.norm_data(obj, materialize=False, overwrite=True)
     assert (soda / "modalities" / "rna" / "assays" / "data" / "size_factors.tsv").is_file()
     assert not (soda / "modalities" / "rna" / "assays" / "data" / "assay_source.h5").is_file()
+
+    # Lazy SF must align to SODA sample prefix (not external H5 stem)
+    from icellpy.object_utils import load_assay_matrix, resolve_assay_sample_id
+
+    assert resolve_assay_sample_id(obj, "rna", src, "counts") == "brain"
+    mat, feats, cells = load_assay_matrix(obj, "rna", "data", use_cell_data=True)
+    assert mat.shape[1] == obj.n_cells
+    assert all(c.startswith("brain_") for c in cells)
+    assert set(cells) <= set(obj.cell_data["cell_id"].astype(str))
+
+
+def test_knetl_fnn_skips_full_dist(tmp_path: Path):
+    """Large-n KNetL must use FNN (no n×n cdist)."""
+    import json
+
+    from icellpy.dimred import _knetl_neighbors
+    from scipy.spatial.distance import cdist as real_cdist
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(80, 5))
+    called = {"n": 0}
+
+    def boom(*a, **k):
+        called["n"] += 1
+        raise AssertionError("full cdist must not run for neighbor_method=fnn")
+
+    import icellpy.dimred as dimred
+
+    dimred.cdist = boom  # type: ignore[attr-defined]
+    try:
+        # Patch where full path imports cdist
+        import scipy.spatial.distance as ssd
+
+        orig = ssd.cdist
+        ssd.cdist = boom  # type: ignore[assignment]
+        try:
+            frm, to, w, method = _knetl_neighbors(X, zoom=8, neighbor_method="fnn")
+        finally:
+            ssd.cdist = orig  # type: ignore[assignment]
+    finally:
+        if hasattr(dimred, "cdist"):
+            delattr(dimred, "cdist")
+
+    assert method == "fnn_chunked"
+    assert frm.size == 80 * 7
+    assert to.size == frm.size
+    assert np.isfinite(w).all()
+
+    # Small-n auto still uses full dist (classic quirk path)
+    frm2, to2, w2, method2 = _knetl_neighbors(X[:30], zoom=5, neighbor_method="full")
+    D = real_cdist(X[:30], X[:30])
+    assert method2 == "full_dist"
+    assert frm2.size == 30 * 4
+    assert D.shape == (30, 30)
+
+    # End-to-end write with FNN
+    genes = [f"g{i}" for i in range(20)]
+    cells = [f"c{i}" for i in range(40)]
+    mat = sparse.random(20, 40, density=0.3, random_state=0, format="csc")
+    mat.data = np.abs(mat.data) * 4
+    df = pd.DataFrame(mat.toarray(), index=genes, columns=cells)
+    a, b = df.iloc[:, :20], df.iloc[:, 20:]
+    agg = ic.data_aggregation(
+        samples=[a, b], sample_ids=["S1", "S2"], out_dir=tmp_path / "agg"
+    )
+    obj = ic.make_obj(agg, out_dir=tmp_path / "knetl", overwrite=True)
+    obj = ic.norm_data(obj, overwrite=True)
+    obj = ic.gene_stats(obj)
+    obj = ic.make_gene_model(obj, gene_num_max=12, dispersion_limit=2.0, base_mean_rank=50)
+    obj = ic.run_pca(obj, npcs=6, pca_method="cov")
+    obj = ic.run_knetl(
+        obj,
+        zoom=8,
+        dims=list(range(1, 5)),
+        do_redux=False,
+        neighbor_method="fnn",
+    )
+    meta = json.loads(
+        (obj.root / "reductions" / "knetl" / "reduction.json").read_text()
+    )
+    assert meta.get("neighbor_method") == "fnn_chunked"
+    assert (obj.root / "reductions" / "knetl" / "cell_embeddings.h5").is_file()
+
+
+def test_pca_cov_backend(tmp_path: Path):
+    """Gene-model PCA should record pca.method=cov (streamed covariance)."""
+    import json
+
+    genes = [f"g{i}" for i in range(30)]
+    cells = [f"c{i}" for i in range(60)]
+    mat = sparse.random(30, 60, density=0.25, random_state=2, format="csc")
+    mat.data = np.abs(mat.data) * 5
+    df = pd.DataFrame(mat.toarray(), index=genes, columns=cells)
+    a, b = df.iloc[:, :30], df.iloc[:, 30:]
+    agg = ic.data_aggregation(samples=[a, b], sample_ids=["A", "B"], out_dir=tmp_path / "agg")
+    obj = ic.make_obj(agg, out_dir=tmp_path / "pca", overwrite=True)
+    obj = ic.norm_data(obj, materialize=False, overwrite=True)
+    obj = ic.gene_stats(obj)
+    obj = ic.make_gene_model(obj, gene_num_max=10, dispersion_limit=2.0, base_mean_rank=40)
+    obj = ic.run_pca(obj, npcs=5)
+    meta = json.loads((obj.root / "reductions" / "pca" / "reduction.json").read_text())
+    assert meta.get("pca.method") == "cov"
+    assert meta.get("n_cells") == 60
+    from icellpy.object_utils import read_dense_h5
+
+    emb, cells_out, _ = read_dense_h5(
+        obj.root / "reductions" / "pca" / "cell_embeddings.h5"
+    )
+    assert emb.shape == (60, 5)
+    assert np.isfinite(emb).all()
