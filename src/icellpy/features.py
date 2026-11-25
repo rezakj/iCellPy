@@ -21,12 +21,95 @@ from .object_utils import (
 from .soda import SodaObject
 
 
+def _gene_stats_stream(
+    obj: SodaObject,
+    *,
+    modality: str,
+    assay_name: str,
+    apply_lazy: bool,
+    chunk_size: int,
+) -> tuple[list[str], int, np.ndarray, np.ndarray, np.ndarray]:
+    """Accumulate per-gene sum / sumsq / nnz over column chunks (kept cells only)."""
+    from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
+    from .lazy_norm import assay_size_factors
+    from .object_utils import assay_h5_paths, resolve_assay_sample_id
+    from .types import clean_name
+
+    paths = assay_h5_paths(obj, modality, assay_name)
+    if not paths:
+        raise FileNotFoundError(f"No assay HDF5 for modality={modality} assay={assay_name}")
+
+    keep = None
+    if not obj.cell_data.empty and "cell_id" in obj.cell_data.columns:
+        keep = set(obj.cell_data["cell_id"].astype(str))
+
+    sf = assay_size_factors(obj, modality, assay_name) if apply_lazy else None
+
+    feats0: list[str] | None = None
+    sum_x: np.ndarray | None = None
+    sum_sq: np.ndarray | None = None
+    nnz: np.ndarray | None = None
+    n_cells = 0
+
+    for p in paths:
+        src = resolve_tenx_source(p)
+        feats, barcodes, shape = peek_tenx_h5(src)
+        feats = [clean_name(f) for f in feats]
+        barcodes = [str(c) for c in barcodes]
+        sample_id = resolve_assay_sample_id(
+            obj,
+            modality,
+            src,
+            "counts" if assay_name in ("data", "counts") else assay_name,
+        )
+        pref = [f"{sample_id}_{c}" for c in barcodes]
+        if keep is not None:
+            n_pref = sum(1 for c in pref if c in keep)
+            n_raw = sum(1 for c in barcodes if c in keep)
+            ids = pref if n_pref >= n_raw else list(barcodes)
+            keep_idx = [i for i, c in enumerate(ids) if c in keep]
+        else:
+            ids = pref
+            keep_idx = list(range(len(ids)))
+
+        if feats0 is None:
+            feats0 = feats
+            n_genes = len(feats0)
+            sum_x = np.zeros(n_genes, dtype=np.float64)
+            sum_sq = np.zeros(n_genes, dtype=np.float64)
+            nnz = np.zeros(n_genes, dtype=np.int64)
+        elif feats != feats0:
+            raise ValueError("Feature mismatch across assay files; re-run make_obj.")
+
+        keep_set = set(keep_idx)
+        for start, end, block in iter_tenx_col_chunks(src, chunk_size=chunk_size):
+            local = [i for i in range(start, end) if i in keep_set]
+            if not local:
+                continue
+            cols = [i - start for i in local]
+            sub = block[:, cols]
+            if sf:
+                scale = np.asarray(
+                    [1.0 / float(sf.get(ids[i], 1.0)) for i in local], dtype=float
+                )
+                sub = sub @ sparse.diags(scale)
+            sum_x += np.asarray(sub.sum(axis=1)).ravel()
+            sum_sq += np.asarray(sub.power(2).sum(axis=1)).ravel()
+            nnz += np.asarray((sub > 0).sum(axis=1)).ravel()
+            n_cells += len(local)
+
+    if feats0 is None or sum_x is None or sum_sq is None or nnz is None:
+        raise RuntimeError("gene_stats: no cells accumulated")
+    return feats0, n_cells, sum_x, sum_sq, nnz
+
+
 def gene_stats(
     x: SodaObject | str | Path,
     *,
     modality: str = "rna",
     assay_name: str | None = None,
     use_raw: bool = True,
+    chunk_size: int = 200_000,
 ) -> SodaObject:
     """Per-gene mean / variance / detection (default: raw ``counts``).
 
@@ -38,6 +121,8 @@ def gene_stats(
         is still lazy (not materialized); materialized ``data`` is used as-is.
     assay_name
         Explicit assay override; default follows ``use_raw``.
+    chunk_size
+        Cells per disk chunk when streaming 10x / CSC assays.
     """
     obj = as_obj(x)
     clock = ToolClock.start(obj, "gene_stats")
@@ -49,19 +134,33 @@ def gene_stats(
         from .lazy_norm import assay_is_lazy_norm
 
         apply_lazy = assay_is_lazy_norm(obj, modality, assay_name)
-    mat, feats, cells = load_assay_matrix(
-        obj,
-        modality,
-        assay_name,
-        use_cell_data=True,
-        apply_lazy_norm=apply_lazy,
-    )
-    clock.n_cells = len(cells)
-    n_cells = int(mat.shape[1])
-    mean = np.asarray(mat.mean(axis=1)).ravel()
-    mean_sq = np.asarray(mat.power(2).mean(axis=1)).ravel()
-    var = np.maximum(mean_sq - mean**2, 0.0)
-    nnz = np.asarray((mat > 0).sum(axis=1)).ravel()
+
+    # Prefer streaming for large on-disk assays; fall back to full load for tiny CSC
+    try:
+        feats, n_cells, sum_x, sum_sq, nnz = _gene_stats_stream(
+            obj,
+            modality=modality,
+            assay_name=assay_name,
+            apply_lazy=apply_lazy,
+            chunk_size=int(chunk_size),
+        )
+        mean = sum_x / max(n_cells, 1)
+        mean_sq = sum_sq / max(n_cells, 1)
+        var = np.maximum(mean_sq - mean**2, 0.0)
+    except Exception:
+        mat, feats, _cells = load_assay_matrix(
+            obj,
+            modality,
+            assay_name,
+            use_cell_data=True,
+            apply_lazy_norm=apply_lazy,
+        )
+        n_cells = int(mat.shape[1])
+        mean = np.asarray(mat.mean(axis=1)).ravel()
+        mean_sq = np.asarray(mat.power(2).mean(axis=1)).ravel()
+        var = np.maximum(mean_sq - mean**2, 0.0)
+        nnz = np.asarray((mat > 0).sum(axis=1)).ravel()
+    clock.n_cells = int(n_cells)
     pct = nnz / max(n_cells, 1)
     sds = np.sqrt(var)
     # Portable columns match iCellR2 gene.stats TSV; extras help Python make_gene_model
@@ -69,7 +168,7 @@ def gene_stats(
         {
             "genes": feats,
             "feature_id": feats,
-            "numberOfCells": nnz.astype(int),
+            "numberOfCells": np.asarray(nnz).astype(int),
             "totalNumberOfCells": n_cells,
             "percentOfCells": pct * 100.0,
             "meanExp": mean,

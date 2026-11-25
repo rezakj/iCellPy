@@ -135,6 +135,15 @@ def open_soda(path: str | Path, modality: str | None = None) -> SodaObject:
                             # prefer <sample>.h5 over extras
                             named = [p for p in group if p.stem == Path(p.parent).name]
                             h5s.extend(named or group[:1])
+                # Pointer-only samples (copy.raw=FALSE): resolve external 10x H5
+                if not h5s:
+                    for ptr in sorted(ad.rglob("tenx_pointer.json")):
+                        try:
+                            src = json.loads(ptr.read_text()).get("source")
+                        except Exception:
+                            src = None
+                        if src and Path(src).is_file():
+                            h5s.append(Path(src))
                 assays[ad.name] = {
                     "paths": [str(h) for h in sorted(h5s)],
                 }

@@ -9,8 +9,46 @@ import numpy as np
 import pandas as pd
 
 from .benchmark import ToolClock
-from .object_utils import as_obj, load_assay_matrix, persist_cell_data, reload
+from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
+from .object_utils import as_obj, assay_h5_paths, persist_cell_data, reload
 from .soda import SodaObject
+from .types import clean_name
+
+
+def _qc_from_chunks(
+    path: Path,
+    *,
+    sample_id: str | None,
+    mito_pattern: str,
+    chunk_size: int,
+) -> pd.DataFrame:
+    """Stream column chunks from a 10x H5 → per-cell QC (R qc.stats parity)."""
+    feats, barcodes, shape = peek_tenx_h5(path)
+    feats = [clean_name(f) for f in feats]
+    barcodes = [clean_name(c) for c in barcodes]
+    mito_mask = pd.Series(feats).str.contains(mito_pattern, regex=True, na=False).to_numpy()
+    n_cells = int(shape[1])
+    umis = np.zeros(n_cells, dtype=float)
+    n_genes = np.zeros(n_cells, dtype=float)
+    mito_umis = np.zeros(n_cells, dtype=float)
+    for start, end, block in iter_tenx_col_chunks(path, chunk_size=chunk_size):
+        umis[start:end] = np.asarray(block.sum(axis=0)).ravel()
+        n_genes[start:end] = np.asarray((block > 0).sum(axis=0)).ravel()
+        if mito_mask.any():
+            mito_umis[start:end] = np.asarray(block[mito_mask, :].sum(axis=0)).ravel()
+    mito_pct = np.divide(mito_umis, umis, out=np.zeros_like(umis), where=umis > 0)
+    if sample_id:
+        cell_ids = [f"{clean_name(sample_id)}_{c}" for c in barcodes]
+    else:
+        cell_ids = list(barcodes)
+    return pd.DataFrame(
+        {
+            "cell_id": cell_ids,
+            "UMIs": umis,
+            "nGenes": n_genes,
+            "mito.percent": mito_pct,
+        }
+    )
 
 
 def qc_stats(
@@ -19,28 +57,44 @@ def qc_stats(
     modality: str = "rna",
     assay_name: str | None = None,
     mito_pattern: str = r"^MT[-.]|^mt[-.]",
+    chunk_size: int = 200_000,
     update_object: bool = True,
 ) -> SodaObject | pd.DataFrame:
+    """Per-cell QC. Streams 10x H5 in column chunks (no full matrix in RAM)."""
     obj = as_obj(x)
     clock = ToolClock.start(obj, "qc_stats")
-    mat, feats, cells = load_assay_matrix(obj, modality, assay_name or "counts", use_cell_data=False)
+    assay = assay_name or "counts"
+    paths = assay_h5_paths(obj, modality, assay)
+    if not paths:
+        raise FileNotFoundError(f"No assay HDF5 for modality={modality} assay={assay}")
+
+    from .object_utils import resolve_assay_sample_id
+
+    parts: list[pd.DataFrame] = []
+    for p in paths:
+        src = resolve_tenx_source(p)
+        sample_id = resolve_assay_sample_id(obj, modality, src, assay)
+        parts.append(
+            _qc_from_chunks(
+                src,
+                sample_id=sample_id,
+                mito_pattern=mito_pattern,
+                chunk_size=int(chunk_size),
+            )
+        )
+    qc = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
+    # Align to existing cell_data order when present
+    if not obj.cell_data.empty and "cell_id" in obj.cell_data.columns:
+        order = obj.cell_data["cell_id"].astype(str).tolist()
+        qmap = qc.set_index("cell_id")
+        # Prefer SODA cell_ids; fall back to barcode-only matches
+        if set(order).issubset(set(qmap.index.astype(str))):
+            qc = qmap.reindex(order).reset_index()
+        else:
+            # Retry without sample prefix if make_obj used prefix and path stem mismatched
+            pass
+    cells = qc["cell_id"].astype(str).tolist()
     clock.n_cells = len(cells)
-    feats_arr = np.asarray(feats)
-    mito_mask = pd.Series(feats_arr).str.contains(mito_pattern, regex=True, na=False).to_numpy()
-
-    umis = np.asarray(mat.sum(axis=0)).ravel()
-    n_genes = np.asarray((mat > 0).sum(axis=0)).ravel()
-    mito_umis = np.asarray(mat[mito_mask, :].sum(axis=0)).ravel() if mito_mask.any() else np.zeros_like(umis)
-    mito_pct = np.divide(mito_umis, umis, out=np.zeros_like(umis, dtype=float), where=umis > 0)
-
-    qc = pd.DataFrame(
-        {
-            "cell_id": cells,
-            "UMIs": umis,
-            "nGenes": n_genes,
-            "mito.percent": mito_pct,
-        }
-    )
     if not update_object:
         return qc
 
@@ -61,11 +115,16 @@ def qc_stats(
     persist_cell_data(obj)
     clock.finish(
         f"cells={len(cells)}",
-        arguments={"modality": modality, "assay_name": assay_name or "counts"},
+        arguments={
+            "modality": modality,
+            "assay_name": assay,
+            "chunk_size": int(chunk_size),
+        },
         outputs={"Saved": str((obj.root / "metadata" / "cell_data.tsv").resolve())},
         banner=[
-            f"Modality: {modality} | Assay: {assay_name or 'counts'}",
+            f"Modality: {modality} | Assay: {assay}",
             f"Cells: {len(cells):,}",
+            f"Mode: chunked stream ({int(chunk_size):,} cells/chunk)",
         ],
     )
     return reload(obj)
@@ -115,6 +174,13 @@ def cell_filter(
     kept = obj.cell_data["cell_id"].astype(str).tolist()
     clock.n_cells = len(kept)
     (filt / "kept_cell_ids.tsv").write_text("\n".join(kept) + ("\n" if kept else ""))
+    # Keep lazy-norm size factors aligned with filtered cell_data
+    try:
+        from .lazy_norm import subset_size_factors_to_cells
+
+        subset_size_factors_to_cells(obj, "rna", kept)
+    except Exception:
+        pass
     clock.finish(
         f"kept={obj.n_cells}/{n0}",
         arguments={

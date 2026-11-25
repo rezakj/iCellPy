@@ -17,7 +17,7 @@ from .soda_layout import ensure_soda_layout
 from .types import Aggregation, AssayHandle, Sample, as_csc_float32, clean_name
 
 # Keep in sync with pyproject.toml / icellpy.__version__ (avoid circular import via __init__).
-_PACKAGE_VERSION = "0.2.1"
+_PACKAGE_VERSION = "0.2.3"
 
 # Shared with iCellR2 make.obj — bump only when on-disk layout contracts change.
 SODA_VERSION = "1.0.0"
@@ -36,11 +36,19 @@ def _write_json(obj: Any, path: Path) -> None:
         json.dump(obj, f, indent=2, default=str)
 
 
-def _write_tenx_meta(dest_h5: Path, feature_ids: list[str], cell_ids: list[str]) -> None:
-    """Write portable tenx_meta.json beside a 10x H5 (SODA forbids .rds)."""
+def _write_tenx_meta(
+    dest_dir: Path,
+    feature_ids: list[str],
+    cell_ids: list[str],
+    *,
+    source: str | Path,
+) -> Path:
+    """Write portable tenx_meta.json (SODA forbids .rds)."""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
     meta = {
         "type": "iCellR2_tenx_h5_meta",
-        "source": str(dest_h5.resolve()),
+        "source": str(Path(source).resolve()),
         "layout": "matrix",
         "group": "matrix",
         "feature.field": "name",
@@ -49,7 +57,34 @@ def _write_tenx_meta(dest_h5: Path, feature_ids: list[str], cell_ids: list[str])
         "n_features": len(feature_ids),
         "n_cells": len(cell_ids),
     }
-    _write_json(meta, dest_h5.parent / "tenx_meta.json")
+    meta_path = dest_dir / "tenx_meta.json"
+    _write_json(meta, meta_path)
+    return meta_path
+
+
+def _write_tenx_pointer(
+    dest_dir: Path,
+    *,
+    source: str | Path,
+    meta_path: Path,
+    n_features: int,
+    n_cells: int,
+    group: str = "matrix",
+) -> Path:
+    """Pointer-only counts (R ``copy.raw = FALSE``)."""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ptr = {
+        "type": "tenx_h5_soda_pointer",
+        "source": str(Path(source).resolve()),
+        "meta_path": str(Path(meta_path).resolve()),
+        "group": group,
+        "n_features": int(n_features),
+        "n_cells": int(n_cells),
+    }
+    ptr_path = dest_dir / "tenx_pointer.json"
+    _write_json(ptr, ptr_path)
+    return ptr_path
 
 
 def _write_kv_tsv(mapping: dict[str, Any], path: Path) -> None:
@@ -137,26 +172,46 @@ def _make_obj_single(
 ) -> Any:
     sample_id = clean_name(sample_id)
     ensure_soda_layout(soda_root, modality)
+
+    tenx_src: Path | None = None
+    mat = None
+    feats: list[str] | None = None
+    cells: list[str] | None = None
+
     if isinstance(x, Sample):
-        if x.handle is not None:
-            mat = None
-            handle = x.handle
-            feats = handle.feature_ids
-            cells = handle.cell_ids
+        if x.handle is not None and getattr(x.handle, "backend", "") == "tenx_h5":
+            tenx_src = Path(x.handle.path)
+            feats = list(x.handle.feature_ids or x.feature_ids or [])
+            cells = list(x.handle.cell_ids or x.cell_ids or [])
+            if not feats or not cells:
+                from .io_h5 import peek_tenx_h5
+
+                feats, cells, _ = peek_tenx_h5(tenx_src)
+                feats = [clean_name(f) for f in feats]
+                cells = [clean_name(c) for c in cells]
+        elif x.handle is not None:
             from .io_h5 import read_csc_hdf5
 
-            if not feats or not cells:
-                mat, feats, cells = read_csc_hdf5(handle.path, group=handle.group)
-            else:
-                mat, _, _ = read_csc_hdf5(handle.path, group=handle.group)
+            mat, feats, cells = read_csc_hdf5(x.handle.path, group=x.handle.group)
         else:
             mat = as_csc_float32(x.matrix)
-            feats = x.feature_ids
-            cells = x.cell_ids
+            feats = list(x.feature_ids or [])
+            cells = list(x.cell_ids or [])
     elif isinstance(x, AssayHandle):
-        from .io_h5 import read_csc_hdf5
+        if getattr(x, "backend", "") == "tenx_h5":
+            tenx_src = Path(x.path)
+            feats = list(x.feature_ids or [])
+            cells = list(x.cell_ids or [])
+            if not feats or not cells:
+                from .io_h5 import peek_tenx_h5
 
-        mat, feats, cells = read_csc_hdf5(x.path, group=x.group)
+                feats, cells, _ = peek_tenx_h5(tenx_src)
+                feats = [clean_name(f) for f in feats]
+                cells = [clean_name(c) for c in cells]
+        else:
+            from .io_h5 import read_csc_hdf5
+
+            mat, feats, cells = read_csc_hdf5(x.path, group=x.group)
     else:
         from scipy import sparse
 
@@ -171,6 +226,8 @@ def _make_obj_single(
         else:
             raise TypeError(type(x))
 
+    assert feats is not None and cells is not None
+
     # exist_ok: ensure_soda_layout may have already created the root (R: showWarnings=FALSE)
     soda_root.mkdir(parents=True, exist_ok=True)
     ensure_soda_layout(soda_root, modality)
@@ -180,9 +237,42 @@ def _make_obj_single(
         d.mkdir(parents=True, exist_ok=True)
 
     dest = assay_dir / f"{sample_id}.h5"
-    handle = write_tenx_hdf5(mat, dest, feature_ids=feats, cell_ids=cells, overwrite=True)
-    handle.sample_id = sample_id
-    _write_tenx_meta(dest, list(feats), list(cells))
+    if tenx_src is not None:
+        if copy_raw:
+            if tenx_src.resolve() != dest.resolve():
+                shutil.copy2(tenx_src, dest)
+            assay_path = str(dest.resolve())
+            meta_path = _write_tenx_meta(assay_dir, list(feats), list(cells), source=dest)
+        else:
+            # Pointer only — keep the original multi-GB file where it is
+            if dest.exists():
+                dest.unlink()
+            assay_path = str(tenx_src.resolve())
+            meta_path = _write_tenx_meta(
+                assay_dir, list(feats), list(cells), source=tenx_src
+            )
+            _write_tenx_pointer(
+                assay_dir,
+                source=tenx_src,
+                meta_path=meta_path,
+                n_features=len(feats),
+                n_cells=len(cells),
+            )
+        handle = AssayHandle(
+            path=assay_path,
+            backend="tenx_h5",
+            group="matrix",
+            sample_id=sample_id,
+            n_features=len(feats),
+            n_cells=len(cells),
+            feature_ids=list(feats),
+            cell_ids=list(cells),
+        )
+    else:
+        handle = write_tenx_hdf5(mat, dest, feature_ids=feats, cell_ids=cells, overwrite=True)
+        handle.sample_id = sample_id
+        assay_path = handle.path
+        _write_tenx_meta(assay_dir, list(feats), list(cells), source=dest)
 
     cell_ids = [f"{sample_id}_{c}" for c in cells]
     cell_data = pd.DataFrame(
@@ -317,7 +407,7 @@ def _make_obj_from_agg(
         }
     )
 
-    # copy/link each sample h5 into SODA
+    # copy / pointer each sample h5 into SODA
     assay_paths = []
     for h, sid in zip(agg.handles, agg.sample_ids):
         dest_dir = assay_root / sid
@@ -325,28 +415,45 @@ def _make_obj_from_agg(
         dest = dest_dir / f"{sid}.h5"
         src = Path(h.path)
         if src.exists() and getattr(h, "backend", "") == "tenx_h5":
-            shutil.copy2(src, dest)
             feats = list(h.feature_ids or [])
             cells = list(h.cell_ids or [])
             if not feats or not cells:
-                from .io_h5 import read_csc_hdf5
+                from .io_h5 import peek_tenx_h5
 
-                _, feats, cells = read_csc_hdf5(dest, group="matrix")
-            _write_tenx_meta(dest, feats, cells)
+                feats, cells, _ = peek_tenx_h5(src)
+                feats = [clean_name(f) for f in feats]
+                cells = [clean_name(c) for c in cells]
+            if copy_raw:
+                shutil.copy2(src, dest)
+                meta_path = _write_tenx_meta(dest_dir, feats, cells, source=dest)
+                assay_paths.append(str(dest.resolve()))
+            else:
+                if dest.exists():
+                    dest.unlink()
+                meta_path = _write_tenx_meta(dest_dir, feats, cells, source=src)
+                _write_tenx_pointer(
+                    dest_dir,
+                    source=src,
+                    meta_path=meta_path,
+                    n_features=len(feats),
+                    n_cells=len(cells),
+                )
+                assay_paths.append(str(src.resolve()))
         elif copy_raw or not src.exists():
             from .io_h5 import read_csc_hdf5
 
             mat, feats, cells = read_csc_hdf5(h.path, group=h.group)
             write_tenx_hdf5(mat, dest, feature_ids=feats, cell_ids=cells, overwrite=True)
-            _write_tenx_meta(dest, feats, cells)
+            _write_tenx_meta(dest_dir, feats, cells, source=dest)
+            assay_paths.append(str(dest.resolve()))
         else:
             # Unknown/legacy handle — read and rewrite as 10x H5
             from .io_h5 import read_csc_hdf5
 
             mat, feats, cells = read_csc_hdf5(h.path, group=h.group)
             write_tenx_hdf5(mat, dest, feature_ids=feats, cell_ids=cells, overwrite=True)
-            _write_tenx_meta(dest, feats, cells)
-        assay_paths.append(str(dest.resolve()))
+            _write_tenx_meta(dest_dir, feats, cells, source=dest)
+            assay_paths.append(str(dest.resolve()))
 
     sample_data = sample_data.copy()
     sample_data["assay_path"] = assay_paths

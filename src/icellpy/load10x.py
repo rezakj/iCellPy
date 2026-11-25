@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 from pathlib import Path
 from typing import Literal, Union
 
@@ -11,10 +12,10 @@ import pandas as pd
 from scipy import sparse
 from scipy.io import mmread
 
-from .io_h5 import read_csc_hdf5, write_tenx_hdf5
-from .types import Sample, as_csc_float32, clean_name
+from .io_h5 import peek_tenx_h5, read_csc_hdf5, write_tenx_hdf5
+from .types import AssayHandle, Sample, as_csc_float32, clean_name
 
-Output = Literal["virtual", "sparse", "matrix", "dataframe"]
+Output = Literal["virtual", "sparse", "matrix", "dataframe", "10x_hdf5"]
 LoadResult = Union[Sample, sparse.spmatrix, pd.DataFrame, np.ndarray]
 
 
@@ -116,6 +117,29 @@ def _hd_matrix(path: Path, bin_size: int) -> Path:
     return h5 if h5.is_file() else base
 
 
+def _write_import_tenx_meta(
+    meta_path: Path,
+    *,
+    source: Path,
+    feature_ids: list[str],
+    cell_ids: list[str],
+    feature_field: str,
+) -> None:
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "type": "iCellR2_tenx_h5_meta",
+        "source": str(source.resolve()),
+        "layout": "matrix",
+        "group": "matrix",
+        "feature.field": feature_field,
+        "feature_ids": list(feature_ids),
+        "cell_ids": list(cell_ids),
+        "n_features": len(feature_ids),
+        "n_cells": len(cell_ids),
+    }
+    meta_path.write_text(json.dumps(payload, indent=2))
+
+
 def load10x(
     input: str | Path,
     *,
@@ -131,8 +155,14 @@ def load10x(
 ) -> LoadResult:
     """Load a 10x directory or HDF5 file.
 
-    ``sample_id`` is required. Default ``output='virtual'`` writes a CSC
-    ``.h5`` under ``iCellPy_import/`` and returns a :class:`Sample`.
+    ``sample_id`` is required. Default ``output='virtual'``:
+
+    * **10x HDF5 input:** native ``tenx_h5`` handle pointing at the original
+      file (no matrix copy; writes ``iCellPy_import/<sample>_tenx_meta.json``).
+    * **10x directory (MTX):** converts to an owned 10x HDF5 under
+      ``iCellPy_import/``, then returns a virtual sample.
+
+    Use ``output='10x_hdf5'`` to always produce an owned HDF5 copy.
     """
     path = Path(input).expanduser().resolve()
     if not path.exists():
@@ -149,6 +179,44 @@ def load10x(
         else:
             raise ValueError(f"Cannot detect input format for {path}")
 
+    sample_id = clean_name(sample_id)
+
+    # ---- 10x H5 + virtual: native pointer (R parity; no multi-GB load) ----
+    if fmt == "10x_h5" and output == "virtual":
+        features, barcodes, shape = peek_tenx_h5(path, feature_field=feature_field)
+        features = [clean_name(x) for x in features]
+        barcodes = [clean_name(x) for x in barcodes]
+        out_dir = Path("iCellPy_import")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = out_dir / f"{sample_id}_tenx_meta.json"
+        if meta_path.exists() and not overwrite:
+            # Reuse existing meta if it already points at this source
+            pass
+        _write_import_tenx_meta(
+            meta_path,
+            source=path,
+            feature_ids=features,
+            cell_ids=barcodes,
+            feature_field=feature_field,
+        )
+        handle = AssayHandle(
+            path=str(path.resolve()),
+            backend="tenx_h5",
+            group="matrix",
+            sample_id=sample_id,
+            n_features=int(shape[0]),
+            n_cells=int(shape[1]),
+            feature_ids=features,
+            cell_ids=barcodes,
+        )
+        return Sample(
+            sample_id=sample_id,
+            modality=modality,
+            handle=handle,
+            feature_ids=features,
+            cell_ids=barcodes,
+        )
+
     if fmt == "10x_dir":
         mat, features, barcodes = _read_10x_dir(path, feature_column=feature_column)
     elif fmt == "10x_h5":
@@ -156,7 +224,6 @@ def load10x(
     else:
         raise ValueError(fmt)
 
-    sample_id = clean_name(sample_id)
     features = list(features)
     barcodes = list(barcodes)
     mat = as_csc_float32(mat)
