@@ -16,6 +16,14 @@ from .soda import open_soda
 from .soda_layout import ensure_soda_layout
 from .types import Aggregation, AssayHandle, Sample, as_csc_float32, clean_name
 
+# Keep in sync with pyproject.toml / icellpy.__version__ (avoid circular import via __init__).
+_PACKAGE_VERSION = "0.2.1"
+
+# Shared with iCellR2 make.obj — bump only when on-disk layout contracts change.
+SODA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.0.0"
+OBJECT_VERSION = "0.2.0"
+
 
 def _write_tsv(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,13 +214,13 @@ def _make_obj_single(
         "project_id": clean_name(project_name),
         "project_name": project_name,
         "date_created": now,
-        "package_version": "0.1.0",
+        "package_version": _PACKAGE_VERSION,
     }
     version = {
-        "object_version": "0.2.0",
-        "schema_version": "1.0.0",
-        "soda_version": "1.0.0",
-        "package_version": "0.1.0",
+        "object_version": OBJECT_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "soda_version": SODA_VERSION,
+        "package_version": _PACKAGE_VERSION,
     }
     _write_json(project_info, meta / "project_info.json")
     _write_json(version, meta / "version.json")
@@ -222,9 +230,9 @@ def _make_obj_single(
     man = {
         "format": "SODA",
         "format_name": "Single Omics Data Archive",
-        "soda_version": "1.0.0",
-        "schema_version": "1.0.0",
-        "package_version": "0.1.0",
+        "soda_version": SODA_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "package_version": _PACKAGE_VERSION,
         "root_dir": str(soda_root),
         "project_name": project_name,
         "modalities": {
@@ -240,8 +248,8 @@ def _make_obj_single(
     _write_kv_tsv(
         {
             "format": "SODA",
-            "soda_version": "1.0.0",
-            "schema_version": "1.0.0",
+            "soda_version": SODA_VERSION,
+            "schema_version": SCHEMA_VERSION,
             "project_name": project_name,
             "root_dir": str(soda_root),
         },
@@ -356,13 +364,13 @@ def _make_obj_from_agg(
         "project_id": clean_name(project_name),
         "project_name": project_name,
         "date_created": now,
-        "package_version": "0.1.0",
+        "package_version": _PACKAGE_VERSION,
     }
     version = {
-        "object_version": "0.2.0",
-        "schema_version": "1.0.0",
-        "soda_version": "1.0.0",
-        "package_version": "0.1.0",
+        "object_version": OBJECT_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "soda_version": SODA_VERSION,
+        "package_version": _PACKAGE_VERSION,
     }
     _write_json(project_info, meta / "project_info.json")
     _write_json(version, meta / "version.json")
@@ -376,9 +384,9 @@ def _make_obj_from_agg(
     )
     man = {
         "format": "SODA",
-        "soda_version": "1.0.0",
-        "schema_version": "1.0.0",
-        "package_version": "0.1.0",
+        "soda_version": SODA_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "package_version": _PACKAGE_VERSION,
         "root_dir": str(soda_root),
         "project_name": project_name,
         "modalities": {
@@ -400,8 +408,8 @@ def _make_obj_from_agg(
     _write_kv_tsv(
         {
             "format": "SODA",
-            "soda_version": "1.0.0",
-            "schema_version": "1.0.0",
+            "soda_version": SODA_VERSION,
+            "schema_version": SCHEMA_VERSION,
             "project_name": project_name,
             "root_dir": str(soda_root),
         },
