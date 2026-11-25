@@ -150,7 +150,6 @@ def _make_obj_single(
 
         mat, feats, cells = read_csc_hdf5(x.path, group=x.group)
     else:
-        import pandas as pd
         from scipy import sparse
 
         if isinstance(x, pd.DataFrame):
@@ -164,7 +163,8 @@ def _make_obj_single(
         else:
             raise TypeError(type(x))
 
-    soda_root.mkdir(parents=True)
+    # exist_ok: ensure_soda_layout may have already created the root (R: showWarnings=FALSE)
+    soda_root.mkdir(parents=True, exist_ok=True)
     ensure_soda_layout(soda_root, modality)
     meta = soda_root / "metadata"
     assay_dir = soda_root / "modalities" / modality / "assays" / assay_name / sample_id
@@ -277,7 +277,8 @@ def _make_obj_from_agg(
     copy_raw: bool,
 ) -> Any:
     modality = agg.modality
-    soda_root.mkdir(parents=True)
+    # exist_ok matches R make.obj dir.create(..., showWarnings = FALSE) after overwrite unlink
+    soda_root.mkdir(parents=True, exist_ok=True)
     ensure_soda_layout(soda_root, modality)
     meta = soda_root / "metadata"
     assay_root = soda_root / "modalities" / modality / "assays" / assay_name

@@ -75,3 +75,29 @@ def test_lazy_norm_pca(tmp_path: Path):
     obj2 = ic.open_soda(obj.root)
     info = (obj2.modalities.get("rna") or {}).get("assays", {}).get("data") or {}
     assert info.get("aggregation") == "lazy_norm" or info.get("aggregation_type") == "lazy_norm"
+
+
+def test_make_obj_overwrite_sample(tmp_path: Path):
+    """overwrite=True must replace an existing .soda (Sample path / tutorial re-run)."""
+    import pytest
+    from icellpy.types import Sample
+
+    mat = sparse.csc_matrix(np.array([[1, 0, 2], [0, 3, 0], [4, 0, 5]], dtype=np.float32))
+    sample = Sample(
+        matrix=mat,
+        feature_ids=["g1", "g2", "g3"],
+        cell_ids=["c1", "c2", "c3"],
+        sample_id="e18_20k",
+        modality="rna",
+    )
+    out = tmp_path / "e18_20k"
+    obj1 = ic.make_obj(sample, out_dir=out, project_name="e18_20k", overwrite=False)
+    assert (tmp_path / "e18_20k.soda").is_dir()
+    assert obj1.n_cells == 3
+    with pytest.raises(FileExistsError):
+        ic.make_obj(sample, out_dir=out, project_name="e18_20k", overwrite=False)
+    obj2 = ic.make_obj(sample, out_dir=out, project_name="e18_20k", overwrite=True)
+    assert obj2.n_cells == 3
+    obj3 = ic.make_obj(sample, out_dir=out, project_name="e18_20k", overwrite=True)
+    assert obj3.n_cells == 3
+    assert (tmp_path / "e18_20k.soda" / "soda.json").is_file()
