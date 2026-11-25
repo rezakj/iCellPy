@@ -14,11 +14,163 @@ def run_sketch(x, **kwargs) -> SodaObject:
     return reload(obj)
 
 
-def run_impute(x, **kwargs) -> SodaObject:
-    raise NotImplementedError(
-        "run_impute is not implemented in iCellPy yet; "
-        "use iCellR2::run.impute() or `iCellR2 run.impute` (streamed SODA assay)."
+def run_impute(
+    x,
+    *,
+    modality: str = "rna",
+    assay_name: str | None = None,
+    new_assay_name: str | None = None,
+    nn: int = 10,
+    dims: list[int] | int | None = None,
+    reduction: str = "pca",
+    use: str = "auto",
+    round_num: bool = True,
+    rounding_digits: int = 3,
+    drop_zero_genes: bool = True,
+    set_active: bool = False,
+    overwrite: bool = True,
+    **kwargs,
+) -> SodaObject:
+    """kNN mean impute (iCellR.imp), matching iCellR2 math on a SODA assay.
+
+    Neighbors from ``use=auto`` PCA / aligned_pca (or umap family), ``nn`` including
+    self, equal-weight mean of neighbor expression. Writes assay ``imputed`` or
+    ``aligned.imputed`` when the neighbor space is aligned.
+    """
+    import json
+
+    import numpy as np
+    from scipy import sparse
+    from sklearn.neighbors import NearestNeighbors
+
+    from .benchmark import ToolClock
+    from .dimred import resolve_use
+    from .io_h5 import write_csc_hdf5
+    from .object_utils import load_assay_matrix, read_dense_h5, write_json
+
+    # absorb classic kwargs
+    if "assay.name" in kwargs:
+        assay_name = kwargs.pop("assay.name")
+    if "new.assay.name" in kwargs:
+        new_assay_name = kwargs.pop("new.assay.name")
+    if "data.type" in kwargs:
+        reduction = kwargs.pop("data.type")
+    if "round.num" in kwargs:
+        round_num = bool(kwargs.pop("round.num"))
+    if "rounding.digits" in kwargs:
+        rounding_digits = int(kwargs.pop("rounding.digits"))
+    kwargs.clear()
+
+    obj = as_obj(x)
+    clock = ToolClock.start(obj, "run_impute")
+    modality = str(modality).lower()
+    fam = "umap" if str(reduction).lower() == "umap" else "pca"
+    src_name, aligned = resolve_use(obj, fam, use)
+
+    if new_assay_name is None or not str(new_assay_name):
+        if aligned:
+            new_assay_name = "aligned.imputed"
+        elif modality == "atac":
+            new_assay_name = "atac.imputed"
+        else:
+            new_assay_name = "imputed"
+    new_assay_name = str(new_assay_name)
+
+    emb_path = obj.root / "reductions" / src_name / "cell_embeddings.h5"
+    emb, cells, _cols = read_dense_h5(emb_path)
+    if dims is None:
+        dim_list = list(range(1, 11))
+    elif isinstance(dims, int):
+        dim_list = list(range(1, int(dims) + 1))
+    else:
+        dim_list = [int(d) for d in dims]
+    cols = [d - 1 for d in dim_list if 1 <= d <= emb.shape[1]]
+    if not cols:
+        raise ValueError("No valid dims for impute embedding.")
+    X = np.asarray(emb[:, cols], dtype=np.float64)
+    n_cells = X.shape[0]
+    clock.n_cells = n_cells
+    nn = int(nn)
+    if nn < 1:
+        raise ValueError("'nn' must be >= 1.")
+    kk = min(nn, n_cells)
+    # sklearn includes self as nearest neighbor when querying the fit set
+    nn_model = NearestNeighbors(n_neighbors=kk, algorithm="auto", metric="euclidean")
+    nn_model.fit(X)
+    knn = nn_model.kneighbors(X, return_distance=False)
+
+    mat, feats, assay_cells = load_assay_matrix(
+        obj,
+        modality,
+        assay_name or "data",
+        use_cell_data=True,
+        apply_lazy_norm=True,
     )
+    # Align assay columns to embedding cell order
+    idx_map = {c: i for i, c in enumerate(assay_cells)}
+    order = [idx_map.get(c) for c in cells]
+    if any(i is None for i in order):
+        missing = [c for c, i in zip(cells, order) if i is None]
+        raise KeyError(f"{len(missing)} embedding cells missing from assay (e.g. {missing[0]})")
+    mat = mat[:, order].tocsc()
+
+    # Equal-weight mean: M_imp = M @ W where W[:, j] averages knn of cell j
+    # Build sparse W (n_cells × n_cells) with 1/kk on neighbor rows
+    rows = knn.ravel()
+    cols_w = np.repeat(np.arange(n_cells), kk)
+    data_w = np.full(rows.shape[0], 1.0 / float(kk), dtype=np.float64)
+    W = sparse.csc_matrix((data_w, (rows, cols_w)), shape=(n_cells, n_cells))
+    imputed = (mat @ W).tocsc()
+
+    if round_num:
+        dig = int(rounding_digits)
+        imputed.data = np.round(imputed.data, dig)
+
+    if drop_zero_genes:
+        keep = np.asarray(imputed.sum(axis=1)).ravel() != 0
+        if not np.all(keep):
+            imputed = imputed[keep, :]
+            feats = [f for f, k in zip(feats, keep) if k]
+
+    dest_dir = obj.root / "modalities" / modality / "assays" / new_assay_name
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "assay_source.h5"
+    write_csc_hdf5(
+        imputed,
+        dest,
+        feature_ids=list(feats),
+        cell_ids=list(cells),
+        overwrite=overwrite,
+    )
+
+    man_path = obj.root / "soda.json"
+    man = json.loads(man_path.read_text()) if man_path.is_file() else {}
+    mods = man.setdefault("modalities", {})
+    m = mods.setdefault(modality, {})
+    assays = m.setdefault("assays", {})
+    entry = {
+        "active": bool(set_active),
+        "aggregation": "single",
+        "path": str(dest.resolve()),
+        "method": "iCellR.imp",
+        "nn": nn,
+        "reduction": src_name,
+        "aligned": bool(aligned),
+        "based_on": src_name,
+        "dims": [c + 1 for c in cols],
+    }
+    assays[new_assay_name] = entry
+    if set_active:
+        m["active_assay"] = new_assay_name
+    write_json(man, man_path)
+
+    clock.finish(
+        msg=f"{new_assay_name} nn={nn} on {src_name}",
+        arguments={"nn": nn, "reduction": src_name, "dims": [c + 1 for c in cols]},
+        outputs={"assay": str(dest)},
+    )
+    log_cmd(obj, "run_impute", f"assay={new_assay_name} nn={nn} source={src_name}")
+    return reload(obj)
 
 
 def add_adt(
@@ -305,6 +457,13 @@ def hto_anno(x, **kwargs) -> SodaObject:
     raise NotImplementedError(
         "hto_anno is not implemented in iCellPy yet; "
         "use iCellR2::hto.anno() or `iCellR2 hto.anno` (streamed SODA HTO demux)."
+    )
+
+
+def hto_demux(x, **kwargs) -> SodaObject:
+    raise NotImplementedError(
+        "hto_demux is not implemented in iCellPy yet; "
+        "use iCellR2::hto.demux() or `iCellR2 hto.demux` (streamed on-disk HTO split)."
     )
 
 

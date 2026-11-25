@@ -139,7 +139,8 @@ Command:
          stats.plot        QC stats plots (png/html)
          cell.filter       filter cells by mito / genes / UMIs
          down.sample       downsample cells by group
-         hto.anno          demultiplex hashtag oligos (HTO)
+         hto.anno          annotate hashtag oligos (HTO)
+         hto.demux         filter + split HTO singlets (use iCellR2)
          norm.data         normalize assay
          gene.stats        gene-level stats
          make.gene.model   feature / HVG model (+ optional plot)
@@ -558,32 +559,68 @@ def _cmd_run_tsne(args: list[str]) -> int:
 
 
 def _cmd_run_knetl(args: list[str]) -> int:
-    opts = _parse(args, {"zoom": 300, "dims": 20, "use": "auto"})
+    opts = _parse(
+        args,
+        {
+            "zoom": 300,
+            "dims": 20,
+            "use": "auto",
+            "data.type": "pca",
+            "do.redux": True,
+            "dim.redux": "umap",
+        },
+    )
     if _want_help(opts):
-        print("Usage:   icellpy run.knetl -soda PATH [-zoom INT] [-dims INT] [-use STR]\n")
+        print(
+            "Usage:   icellpy run.knetl -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -zoom INT           neighborhood size (default 300)\n"
+            "  -dims SPEC          default 20 (=1:20) or 1:N\n"
+            "  -use STR            auto|pca|aligned_pca\n"
+            "  -data.type STR      pca|umap (default pca)\n"
+            "  -joint              per-condition neighbors (incl. self)\n"
+            "  -do.redux BOOL      UMAP/PCA unpack of igraph layout (default TRUE)\n"
+            "  -dim.redux STR      umap|pca (default umap)\n"
+            "Notes:   Classic layout→UMAP path (matches iCellR2 2.0.5).\n"
+            "         use=auto prefers aligned_pca. Writes reductions/knetl\n"
+            "         or reductions/aligned_knetl.\n"
+        )
         return 0
     from .dimred import run_knetl
 
+    dims_raw = _flag1(opts, "dims", 20)
+    if isinstance(dims_raw, str) and ":" in dims_raw:
+        dims_arg: Any = _parse_dims(dims_raw, list(range(1, 21)))
+    else:
+        dims_arg = _as_int(dims_raw, 20)
     print(
         run_knetl(
             _require_soda(opts),
             zoom=_as_int(_flag1(opts, "zoom", 300), 300),
-            dims=_as_int(_flag1(opts, "dims", 20), 20),
+            dims=dims_arg,
             use=_flag1(opts, "use", "auto"),
+            data_type=_flag1(opts, "data.type", "pca"),
+            joint=_as_bool(_flag(opts, "joint"), False),
+            do_redux=_as_bool(_flag1(opts, "do.redux", True), True),
+            dim_redux=_flag1(opts, "dim.redux", "umap"),
         )
     )
     return 0
 
 
 def _cmd_iclust(args: list[str]) -> int:
-    opts = _parse(args, {"dims": "1:10", "sensitivity": 30, "data.type": "pca"})
+    opts = _parse(
+        args, {"dims": "1:10", "sensitivity": 30, "data.type": "pca", "use": "auto"}
+    )
     if _want_help(opts):
         print(
             "Usage:   icellpy iclust -soda PATH [options]\n\n"
             "Options:\n"
             "  -dims STR           default 1:10\n"
-            "  -sensitivity INT    Louvain resolution-ish (default 30)\n"
-            "  -data.type STR      pca (default)\n"
+            "  -sensitivity INT    Louvain k (default 30)\n"
+            "  -data.type STR      pca|umap (default pca)\n"
+            "  -use STR            auto|pca|aligned_pca\n"
+            "Notes:   use=auto prefers aligned_pca / aligned_umap when present.\n"
         )
         return 0
     from .cluster import iclust
@@ -595,6 +632,7 @@ def _cmd_iclust(args: list[str]) -> int:
             dims=dims,
             sensitivity=_as_int(_flag1(opts, "sensitivity", 30), 30),
             data_type=_flag1(opts, "data.type", "pca"),
+            use=_flag1(opts, "use", "auto"),
         )
     )
     return 0
@@ -891,6 +929,21 @@ def _cmd_hto_anno(args: list[str]) -> int:
     return 0
 
 
+def _cmd_hto_demux(args: list[str]) -> int:
+    opts = _parse(args)
+    if _want_help(opts):
+        print(
+            "Usage:   icellpy hto.demux -soda PATH [options]\n\n"
+            "Notes:   Not implemented in iCellPy yet.\n"
+            "         Use: iCellR2 hto.demux -soda PATH …\n"
+        )
+        return 0
+    from .extra import hto_demux
+
+    print(hto_demux(_require_soda(opts)))
+    return 0
+
+
 def _cmd_run_cgumap(args: list[str]) -> int:
     opts = _parse(args, {"dims": "1:10"})
     if _want_help(opts):
@@ -908,23 +961,46 @@ def _cmd_run_cgumap(args: list[str]) -> int:
 
 
 def _cmd_run_impute(args: list[str]) -> int:
-    opts = _parse(args, {"nn": 10, "dims": "1:10"})
+    opts = _parse(
+        args,
+        {
+            "nn": 10,
+            "dims": "1:10",
+            "reduction": "pca",
+            "use": "auto",
+            "modality": "rna",
+        },
+    )
     if _want_help(opts):
         print(
             "Usage:   icellpy run.impute -soda PATH [options]\n\n"
             "Options:\n"
-            "  -nn INT             neighbors (default 10)\n"
+            "  -nn INT             neighbors incl. self (default 10)\n"
             "  -dims SPEC          default 1:10\n"
+            "  -reduction STR      pca|umap (default pca)\n"
+            "  -use STR            auto|pca|aligned_pca\n"
+            "  -assay.name NAME    source assay (default data)\n"
+            "  -new.assay.name NAME  default imputed / aligned.imputed\n"
+            "  -modality NAME      default rna\n"
+            "Notes:   iCellR.imp kNN mean → assay imputed (requires run.pca).\n"
+            "         use=auto prefers aligned_pca when present.\n"
         )
         return 0
     from . import run_impute
 
-    kwargs: dict[str, Any] = {}
-    if "nn" in opts:
-        kwargs["nn"] = _as_int(_flag1(opts, "nn", 10), 10)
-    if "dims" in opts:
-        kwargs["dims"] = _parse_dims(_flag1(opts, "dims", "1:10"), list(range(1, 11)))
-    print(run_impute(_require_soda(opts), **kwargs))
+    print(
+        run_impute(
+            _require_soda(opts),
+            nn=_as_int(_flag1(opts, "nn", 10), 10),
+            dims=_parse_dims(_flag1(opts, "dims", "1:10"), list(range(1, 11))),
+            reduction=_flag1(opts, "reduction", "pca"),
+            use=_flag1(opts, "use", "auto"),
+            assay_name=_flag1(opts, "assay.name", None),
+            new_assay_name=_flag1(opts, "new.assay.name", None),
+            modality=_flag1(opts, "modality", "rna"),
+            set_active=_as_bool(_flag(opts, "set.active"), False),
+        )
+    )
     return 0
 
 
@@ -1475,6 +1551,8 @@ _HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "down-sample": _cmd_down_sample,
     "hto.anno": _cmd_hto_anno,
     "hto-anno": _cmd_hto_anno,
+    "hto.demux": _cmd_hto_demux,
+    "hto-demux": _cmd_hto_demux,
     "norm.data": _cmd_norm_data,
     "norm-data": _cmd_norm_data,
     "gene.stats": _cmd_gene_stats,
@@ -1535,8 +1613,11 @@ _HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "clono.plot": _cmd_clono_plot,
     "clono-plot": _cmd_clono_plot,
     "cc": _cmd_cc,
+    "cell.cycle": _cmd_cc,
+    "cell-cycle": _cmd_cc,
     "add.visium": _cmd_add_visium,
     "add-visium": _cmd_add_visium,
+    "add.10x.image": _cmd_add_visium,
     "add-10x-image": _cmd_add_visium,
     "add.xenium": _cmd_add_xenium,
     "add-xenium": _cmd_add_xenium,

@@ -27,6 +27,7 @@ from .extra import (
     adt_rna_merge,
     cell_cycle,
     hto_anno,
+    hto_demux,
     norm_adt,
     run_impute,
     run_sketch,
@@ -59,7 +60,7 @@ from .qc import cell_filter, down_sample, qc_stats
 from .soda import SodaObject, open_soda
 from .soda_utils import install_cli, refresh_soda, validate_soda
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     # core
@@ -145,5 +146,6 @@ __all__ = [
     "atac_rna_merge",
     "cell_cycle",
     "hto_anno",
+    "hto_demux",
     "__version__",
 ]

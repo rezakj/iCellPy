@@ -885,63 +885,255 @@ def resolve_use(obj: SodaObject, family: str = "pca", use: str = "auto") -> tupl
     return name, name.startswith("aligned_")
 
 
+def _knetl_neighbors(
+    X: np.ndarray,
+    zoom: int,
+    *,
+    joint: bool = False,
+    conditions: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Classic KNetL edges: full Euclidean dist, ``order(...)[2:zoom]``, weights ``D[MyOrd]``.
+
+    Weights follow the classic R linear-index form (column-major flatten), matching
+    iCellR2 ``.ic2_knetl_neighbors``.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    n = X.shape[0]
+    zoom = int(zoom)
+    if zoom < 3:
+        raise ValueError("'zoom' must be >= 3 (classic neighbors are 2:zoom).")
+    if zoom >= n:
+        raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n}).")
+
+    # Pairwise Euclidean distances (cells × cells), matching stats::dist → as.matrix.
+    from scipy.spatial.distance import cdist
+
+    D = cdist(X, X, metric="euclidean")
+    D_flat = D.ravel(order="F")  # R matrix linear indexing is column-major
+
+    if not joint:
+        n_edges = n * (zoom - 1)
+        frm = np.empty(n_edges, dtype=np.int64)
+        to = np.empty(n_edges, dtype=np.int64)
+        weight = np.empty(n_edges, dtype=np.float64)
+        pos = 0
+        for i in range(n):
+            # R: order(D[, i])[2:zoom] → 1-based; here 0-based argsort, drop self
+            my_ord = np.argsort(D[:, i], kind="mergesort")[1:zoom]
+            idx = slice(pos, pos + zoom - 1)
+            frm[idx] = i
+            to[idx] = my_ord
+            # Classic quirk: D[MyOrd] with 1-based MyOrd as linear indices
+            weight[idx] = D_flat[my_ord]
+            pos += zoom - 1
+        return frm, to, weight
+
+    if conditions is None or len(conditions) != n:
+        raise ValueError("'joint=True' requires a condition label per cell.")
+    conditions = np.asarray(conditions, dtype=object)
+    levels = list(dict.fromkeys(conditions.tolist()))
+    frm_l: list[int] = []
+    to_l: list[int] = []
+    w_l: list[float] = []
+    ids = np.arange(n)
+    for i in range(n):
+        cell_ord = ids[np.argsort(D[:, i], kind="mergesort")]
+        for lev in levels:
+            hit = cell_ord[conditions[cell_ord] == lev]
+            if hit.size < 1:
+                continue
+            take = hit[: min(zoom, hit.size)]
+            frm_l.extend([i] * int(take.size))
+            to_l.extend(take.tolist())
+            w_l.extend(D_flat[take].tolist())
+    return (
+        np.asarray(frm_l, dtype=np.int64),
+        np.asarray(to_l, dtype=np.int64),
+        np.asarray(w_l, dtype=np.float64),
+    )
+
+
+def _knetl_igraph_layout(frm, to, weight, cell_ids, *, dim: int = 2, seed: int = 1):
+    """Build undirected igraph and lay out (``layout_auto`` ≈ R ``layout_nicely``)."""
+    try:
+        import igraph as ig
+    except ImportError as e:
+        raise ImportError(
+            "python-igraph is required for run_knetl classic layout. "
+            "Install with: pip install igraph"
+        ) from e
+
+    n = len(cell_ids)
+    ok = (
+        (frm >= 0)
+        & (frm < n)
+        & (to >= 0)
+        & (to < n)
+        & np.isfinite(weight)
+    )
+    edges = list(zip(frm[ok].tolist(), to[ok].tolist()))
+    g = ig.Graph(n=n, edges=edges, directed=False)
+    g.es["weight"] = weight[ok].tolist()
+    g.vs["name"] = list(cell_ids)
+    # Drop non-positive weights like igraph may ignore in R smoke
+    # (layout still runs on topology).
+    rng_seed = int(seed)
+    try:
+        ig.set_random_number_generator(np.random.default_rng(rng_seed))
+    except Exception:
+        np.random.seed(rng_seed)
+    if int(dim) >= 3:
+        lay = g.layout_fruchterman_reingold_3d()
+    else:
+        lay = g.layout_auto()
+    return np.asarray(lay.coords, dtype=np.float64), g
+
+
+def _knetl_unpack_umap(
+    lay2: np.ndarray,
+    *,
+    n_components: int = 2,
+    min_dist: float = 0.01,
+    spread: float = 1.0,
+) -> np.ndarray:
+    """UMAP on scaled 2D layout with classic run.umap defaults (n_neighbors=15, seed 0)."""
+    try:
+        import umap
+    except ImportError as e:
+        raise ImportError("umap-learn is required for KNetL UMAP unpack.") from e
+    n_neighbors = min(15, lay2.shape[0] - 1)
+    if n_neighbors < 2:
+        raise ValueError("Need at least 3 cells for UMAP unpack.")
+    return umap.UMAP(
+        n_neighbors=n_neighbors,
+        n_components=int(n_components),
+        min_dist=float(min_dist),
+        spread=float(spread),
+        metric="euclidean",
+        init="random",
+        random_state=0,
+    ).fit_transform(lay2)
+
+
 def run_knetl(
     x: SodaObject | str | Path,
     *,
     modality: str = "rna",
     zoom: int = 300,
-    dims: int = 20,
+    dims: int | list[int] = 20,
     use: str = "auto",
     data_type: str = "pca",
+    joint: bool = False,
+    condition_by: str = "condition_id",
+    do_redux: bool = True,
+    dim_redux: str = "umap",
     min_dist: float = 0.01,
+    spread: float = 1.0,
+    n_components: int = 2,
     seed: int = 1,
+    max_graph_edges: int = 2_000_000,
 ) -> SodaObject:
-    """KNetL map: UMAP on a wide kNN (``zoom``) of PCA or UMAP. No n×n distances.
+    """KNetL map matching iCellR2 / classic: dist → igraph layout → optional UMAP unpack.
 
-    Writes ``reductions/knetl`` or ``reductions/aligned_knetl``.
+    Writes ``reductions/knetl`` or ``reductions/aligned_knetl`` when source is aligned.
     """
     obj = as_obj(x)
+    clock = ToolClock.start(obj, "run_knetl")
     family = "umap" if str(data_type).lower() == "umap" else "pca"
     src_name, aligned = resolve_use(obj, family, use)
     emb, cells, _cols = read_dense_h5(obj.root / "reductions" / src_name / "cell_embeddings.h5")
-    nd = min(int(dims), emb.shape[1])
-    X = np.asarray(emb[:, :nd], dtype=np.float64)
-    k = min(int(zoom) - 1, X.shape[0] - 1)
-    if k < 2:
-        raise ValueError("zoom must leave at least 2 neighbors.")
-    try:
-        import umap
-    except ImportError as e:
-        raise ImportError("umap-learn is required for run_knetl.") from e
-    um = umap.UMAP(
-        n_neighbors=k,
-        n_components=2,
-        min_dist=min_dist,
-        metric="euclidean",
-        init="random",
-        random_state=seed,
-    ).fit_transform(X)
+    if isinstance(dims, int):
+        dim_list = list(range(1, int(dims) + 1))
+    else:
+        dim_list = [int(d) for d in dims]
+    cols = [d - 1 for d in dim_list if 1 <= d <= emb.shape[1]]
+    if len(cols) < 2:
+        raise ValueError("Need at least 2 source dimensions.")
+    X = np.asarray(emb[:, cols], dtype=np.float64)
+    n_cells = X.shape[0]
+    clock.n_cells = n_cells
+    zoom = int(zoom)
+    if zoom >= n_cells:
+        raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n_cells}).")
+
+    conditions = None
+    if joint:
+        cd = obj.cell_data.copy()
+        if "cell_id" not in cd.columns:
+            raise ValueError("cell_data needs cell_id for joint KNetL.")
+        cd["cell_id"] = cd["cell_id"].astype(str)
+        col = condition_by if condition_by in cd.columns else "sample_id"
+        if col not in cd.columns:
+            raise ValueError(f"cell_data has no {condition_by}")
+        cmap = dict(zip(cd["cell_id"], cd[col].astype(str)))
+        conditions = np.array([cmap[c] for c in cells], dtype=object)
+
+    frm, to, weight = _knetl_neighbors(X, zoom, joint=bool(joint), conditions=conditions)
+    if frm.size > int(max_graph_edges):
+        raise ValueError(
+            f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
+            "Lower zoom or raise max_graph_edges."
+        )
+
+    lay2, _g = _knetl_igraph_layout(frm, to, weight, cells, dim=2, seed=seed)
+    # Classic scales the igraph layout before optional UMAP/PCA unpack.
+    mu = lay2.mean(axis=0)
+    sd = lay2.std(axis=0, ddof=1)
+    sd[sd == 0] = 1.0
+    lay2 = (lay2 - mu) / sd
+
+    if do_redux:
+        if str(dim_redux).lower() == "pca":
+            from sklearn.decomposition import PCA
+
+            ncomp = min(int(n_components), lay2.shape[1])
+            lay = PCA(n_components=ncomp, random_state=0).fit_transform(lay2)
+        else:
+            lay = _knetl_unpack_umap(
+                lay2, n_components=int(n_components), min_dist=min_dist, spread=spread
+            )
+    else:
+        lay = lay2
+
     out_name = "aligned_knetl" if aligned else "knetl"
     red = obj.root / "reductions" / out_name
     red.mkdir(parents=True, exist_ok=True)
     ep = red / "cell_embeddings.h5"
     mp = red / "reduction.json"
-    write_dense_h5(np.asarray(um, dtype=float), ep, row_ids=list(cells), col_ids=["V1", "V2"])
+    colnames = [f"V{i}" for i in range(1, lay.shape[1] + 1)]
+    write_dense_h5(np.asarray(lay, dtype=float), ep, row_ids=list(cells), col_ids=colnames)
     write_json(
         {
             "name": out_name,
             "mark": "Aligned" if aligned else None,
             "aligned": aligned,
             "source": src_name,
+            "based_on": src_name,
             "zoom": int(zoom),
-            "k": int(k),
-            "dims": list(range(1, nd + 1)),
+            "k": int(zoom) - 1,
+            "dims": [c + 1 for c in cols],
+            "joint": bool(joint),
             "n_cells": len(cells),
+            "n_components": int(lay.shape[1]),
+            "pipeline": "classic_layout_then_redux",
+            "do_redux": bool(do_redux),
+            "dim_redux": str(dim_redux),
             "paths": {"embeddings": str(ep)},
         },
         mp,
     )
     update_manifest_reduction(obj, modality, out_name, ep, mp)
+    clock.finish(
+        msg=f"{out_name} zoom={zoom}",
+        arguments={
+            "zoom": zoom,
+            "source": src_name,
+            "dims": [c + 1 for c in cols],
+            "joint": bool(joint),
+            "do_redux": bool(do_redux),
+        },
+        outputs={"reduction": str(red)},
+    )
     return reload(obj)
 
 

@@ -92,13 +92,32 @@ def write_benchmark_txt(soda_root: Path | str, st: dict[str, Any] | None = None)
                 f"{max(0.0, float(t.get('peak_delta') or 0)):+8.0f} | {rate_s:>12s} | "
                 f"{t.get('timestamp') or '—'}"
             )
-            path_rows.extend(
-                [
-                    f"# {i:4d}  {t.get('function_name', '?')}",
-                    f"#        input:   {t.get('input_dir') or '—'}",
-                    f"#        output:  {t.get('output_dir') or '—'}",
-                ]
-            )
+            block = [
+                f"# {i:4d}  {t.get('function_name', '?')}",
+                f"#        input:   {t.get('input_dir') or '—'}",
+                f"#        output:  {t.get('output_dir') or '—'}",
+            ]
+            inns = t.get("inputs") or {}
+            outs = t.get("outputs") or {}
+            if inns:
+                block.append("#        inputs:")
+                if isinstance(inns, dict):
+                    for j, (nm, val) in enumerate(inns.items(), start=1):
+                        key = nm or f"path{j}"
+                        block.append(f"#          - {key}: {val}")
+                else:
+                    for j, val in enumerate(inns, start=1):
+                        block.append(f"#          - path{j}: {val}")
+            if outs:
+                block.append("#        outputs:")
+                if isinstance(outs, dict):
+                    for j, (nm, val) in enumerate(outs.items(), start=1):
+                        key = nm or f"path{j}"
+                        block.append(f"#          - {key}: {val}")
+                else:
+                    for j, val in enumerate(outs, start=1):
+                        block.append(f"#          - path{j}: {val}")
+            path_rows.extend(block)
     else:
         rows = ["   (no tools finished yet)"]
         path_rows = ["#   (none)"]
@@ -174,6 +193,7 @@ def record_tool(
     in_dir = input_dir or str(root.resolve())
     out_dir = output_dir or str(root.resolve())
     outs = dict(outputs or {})
+    inns = dict(inputs or {})
     entry = {
         "function_name": display_name(name),
         "wall": float(wall),
@@ -183,6 +203,7 @@ def record_tool(
         "timestamp": ts,
         "input_dir": in_dir,
         "output_dir": out_dir,
+        "inputs": inns,
         "outputs": outs,
         "msg": msg,
     }

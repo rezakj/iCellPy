@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "icellpy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Large-scale single-cell analysis with on-disk SODA archives (Python companion to iCellR2)"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -26,6 +26,7 @@ dependencies = [
 cli = ["typer>=0.12"]
 umap = ["umap-learn>=0.5"]
 cluster = ["igraph>=0.11", "python-louvain>=0.16", "networkx>=3.0"]
+knetl = ["igraph>=0.11", "umap-learn>=0.5"]
 dev = ["pytest>=7.0", "ruff>=0.4"]
 all = ["umap-learn>=0.5", "typer>=0.12", "igraph>=0.11", "python-louvain>=0.16", "networkx>=3.0"]
 
