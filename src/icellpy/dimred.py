@@ -1342,6 +1342,31 @@ def _knetl_neighbors_full(
     )
 
 
+def _knetl_drop_self(
+    idxs: np.ndarray, dists: np.ndarray, k_edge: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Drop self-neighbor column (vectorized when rank-0 is self)."""
+    n, kk = idxs.shape
+    k_edge = int(k_edge)
+    if kk >= k_edge + 1:
+        self_first = int(np.sum(idxs[:, 0] == np.arange(n)))
+        if self_first >= max(1, int(0.9 * n)):
+            return idxs[:, 1 : k_edge + 1].astype(np.int64), dists[:, 1 : k_edge + 1]
+    out_i = np.empty((n, k_edge), dtype=np.int64)
+    out_d = np.empty((n, k_edge), dtype=np.float64)
+    for r in range(n):
+        hit = idxs[r]
+        dhit = dists[r]
+        self = np.where((hit == r) | (dhit <= 0))[0]
+        if self.size:
+            keep = [j for j in range(hit.size) if j != int(self[0])][:k_edge]
+        else:
+            keep = list(range(k_edge))
+        out_i[r] = hit[keep]
+        out_d[r] = dhit[keep]
+    return out_i, out_d
+
+
 def _knetl_neighbors_fnn(
     X: np.ndarray,
     zoom: int,
@@ -1349,11 +1374,12 @@ def _knetl_neighbors_fnn(
     joint: bool = False,
     conditions: np.ndarray | None = None,
     chunk_size: int = 25_000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Chunked kNN via sklearn (no n×n distance matrix; iCellR2 FNN parity).
 
     Neighbor indices match classic Euclidean ``order`` (ties aside). Edge
     weights are true distances (not the classic linear-index quirk).
+    Returns ``(from, to, weight, idx, dist)``.
     """
     from sklearn.neighbors import NearestNeighbors
 
@@ -1368,26 +1394,18 @@ def _knetl_neighbors_fnn(
             n_neighbors=int(zoom), metric="euclidean", algorithm="auto"
         )
         nn.fit(X)
-        idx = np.empty((n, k_edge), dtype=np.int64)
-        distm = np.empty((n, k_edge), dtype=np.float64)
+        idx_raw = np.empty((n, int(zoom)), dtype=np.int64)
+        dist_raw = np.empty((n, int(zoom)), dtype=np.float64)
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
             dists, idxs = nn.kneighbors(X[start:end], return_distance=True)
-            # Drop self (usually rank-0); keep zoom-1 neighbors
-            for r, global_i in enumerate(range(start, end)):
-                hit = idxs[r]
-                dhit = dists[r]
-                self = np.where((hit == global_i) | (dhit <= 0))[0]
-                if self.size:
-                    keep = [j for j in range(hit.size) if j != int(self[0])][:k_edge]
-                else:
-                    keep = list(range(k_edge))
-                idx[global_i] = hit[keep]
-                distm[global_i] = dhit[keep]
+            idx_raw[start:end] = idxs
+            dist_raw[start:end] = dists
+        idx, distm = _knetl_drop_self(idx_raw, dist_raw, k_edge)
         frm = np.repeat(np.arange(n, dtype=np.int64), k_edge)
         to = idx.reshape(-1)
         weight = distm.reshape(-1)
-        return frm, to, weight
+        return frm, to, weight, idx, distm
 
     if conditions is None or len(conditions) != n:
         raise ValueError("'joint=True' requires a condition label per cell.")
@@ -1416,11 +1434,49 @@ def _knetl_neighbors_fnn(
         frm_parts.append(np.repeat(np.arange(n, dtype=np.int64), k_lev))
         to_parts.append(take_all.reshape(-1))
         w_parts.append(dist_all.reshape(-1))
+    empty_i = np.zeros((0, 0), dtype=np.int64)
+    empty_d = np.zeros((0, 0), dtype=np.float64)
     return (
         np.concatenate(frm_parts) if frm_parts else np.zeros(0, dtype=np.int64),
         np.concatenate(to_parts) if to_parts else np.zeros(0, dtype=np.int64),
         np.concatenate(w_parts) if w_parts else np.zeros(0, dtype=np.float64),
+        empty_i,
+        empty_d,
     )
+
+
+def _knetl_neighbors_ann(
+    X: np.ndarray,
+    zoom: int,
+    *,
+    n_threads: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Approximate Euclidean kNN via pynndescent (umap-learn dependency)."""
+    X = np.asarray(X, dtype=np.float64)
+    n = X.shape[0]
+    k_edge = int(zoom) - 1
+    try:
+        import pynndescent
+    except ImportError as e:
+        raise ImportError(
+            "pynndescent is required for large-n run_knetl ANN "
+            "(comes with umap-learn)."
+        ) from e
+    index = pynndescent.NNDescent(
+        X,
+        n_neighbors=int(zoom),
+        metric="euclidean",
+        n_jobs=int(n_threads),
+        verbose=False,
+    )
+    idxs, dists = index.neighbor_graph
+    idxs = np.asarray(idxs, dtype=np.int64)
+    dists = np.asarray(dists, dtype=np.float64)
+    idx, distm = _knetl_drop_self(idxs, dists, k_edge)
+    frm = np.repeat(np.arange(n, dtype=np.int64), k_edge)
+    to = idx.reshape(-1)
+    weight = distm.reshape(-1)
+    return frm, to, weight, idx, distm
 
 
 def _knetl_neighbors(
@@ -1431,12 +1487,13 @@ def _knetl_neighbors(
     conditions: np.ndarray | None = None,
     neighbor_method: str = "auto",
     max_cells_full_dist: int = 5000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
-    """KNetL neighbor edges: classic full dist on small n, FNN otherwise.
+    prefer_ann: bool = False,
+    n_threads: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, np.ndarray | None, np.ndarray | None]:
+    """KNetL neighbor edges: full dist / FNN / ANN.
 
-    ``neighbor_method``: ``auto`` | ``full`` | ``fnn``. Full n×n is OOM on
-    large data; FNN matches iCellR2 (max.cells.full.dist default 5000).
-    Returns ``(from, to, weight, method_used)``.
+    ``neighbor_method``: ``auto`` | ``full`` | ``fnn`` | ``ann``.
+    Returns ``(from, to, weight, method_used, idx_or_None, dist_or_None)``.
     """
     X = np.asarray(X, dtype=np.float64)
     n = X.shape[0]
@@ -1448,23 +1505,46 @@ def _knetl_neighbors(
 
     method = (neighbor_method or "auto").lower()
     if method == "auto":
-        method = "full_dist" if n <= int(max_cells_full_dist) else "fnn_chunked"
+        if n <= int(max_cells_full_dist):
+            method = "full_dist"
+        elif prefer_ann and not joint:
+            method = "ann"
+        else:
+            method = "fnn_chunked"
     elif method == "full":
         method = "full_dist"
     elif method == "fnn":
         method = "fnn_chunked"
+    elif method in ("ann", "hnsw", "pynndescent"):
+        method = "ann"
     else:
-        raise ValueError("neighbor_method must be auto, full, or fnn.")
+        raise ValueError("neighbor_method must be auto, full, fnn, or ann.")
 
     if method == "full_dist":
         frm, to, weight = _knetl_neighbors_full(
             X, zoom, joint=joint, conditions=conditions
         )
-    else:
-        frm, to, weight = _knetl_neighbors_fnn(
-            X, zoom, joint=joint, conditions=conditions
-        )
-    return frm, to, weight, method
+        return frm, to, weight, method, None, None
+    if method == "ann":
+        if joint:
+            frm, to, weight, idx, distm = _knetl_neighbors_fnn(
+                X, zoom, joint=True, conditions=conditions
+            )
+            return frm, to, weight, "fnn_chunked", idx if idx.size else None, distm if distm.size else None
+        try:
+            frm, to, weight, idx, distm = _knetl_neighbors_ann(
+                X, zoom, n_threads=int(n_threads)
+            )
+            return frm, to, weight, "ann", idx, distm
+        except ImportError:
+            frm, to, weight, idx, distm = _knetl_neighbors_fnn(
+                X, zoom, joint=False, conditions=None
+            )
+            return frm, to, weight, "fnn_chunked", idx, distm
+    frm, to, weight, idx, distm = _knetl_neighbors_fnn(
+        X, zoom, joint=joint, conditions=conditions
+    )
+    return frm, to, weight, method, idx if idx.size else None, distm if distm.size else None
 
 
 def _knetl_igraph_layout(frm, to, weight, cell_ids, *, dim: int = 2, seed: int = 1):
@@ -1531,6 +1611,39 @@ def _knetl_unpack_umap(
     ).fit_transform(lay2)
 
 
+def _knetl_umap_on_source(
+    X: np.ndarray,
+    idx: np.ndarray,
+    distm: np.ndarray,
+    *,
+    n_components: int = 2,
+    min_dist: float = 0.01,
+    spread: float = 1.0,
+    n_threads: int = 4,
+) -> np.ndarray:
+    """Large-n path: UMAP on source embedding with precomputed knn."""
+    try:
+        import umap
+    except ImportError as e:
+        raise ImportError("umap-learn is required for large-n run_knetl.") from e
+    k = int(idx.shape[1])
+    if k < 2:
+        raise ValueError("Need at least 2 neighbors for UMAP-on-source.")
+    # umap-learn accepts precomputed knn via precomputed_knn=(knn_indices, knn_dists, _)
+    knn_indices = np.asarray(idx, dtype=np.int32)
+    knn_dists = np.asarray(distm, dtype=np.float32)
+    return umap.UMAP(
+        n_neighbors=k,
+        n_components=int(n_components),
+        min_dist=float(min_dist),
+        spread=float(spread),
+        metric="euclidean",
+        precomputed_knn=(knn_indices, knn_dists, None),
+        random_state=0,
+        n_jobs=int(n_threads),
+    ).fit_transform(X)
+
+
 def run_knetl(
     x: SodaObject | str | Path,
     *,
@@ -1551,14 +1664,19 @@ def run_knetl(
     max_graph_edges: int = 2_000_000,
     neighbor_method: str = "auto",
     max_cells_full_dist: int = 5000,
+    max_cells_igraph_layout: int = 25_000,
+    large_n_zoom: int = 50,
+    force_zoom: bool = False,
 ) -> SodaObject:
-    """KNetL map matching iCellR2 / classic: kNN → igraph layout → optional UMAP unpack.
+    """KNetL map matching iCellR2: classic layout path or large-n UMAP-on-source.
 
-    Neighbor search uses classic full ``dist`` only when ``n_cells`` is below
-    ``max_cells_full_dist`` (default 5000; or ``neighbor_method='full'``).
-    Larger data uses sklearn FNN (no n×n matrix), matching iCellR2 chunked FNN.
+    Small/medium ``n``: kNN → igraph layout → optional UMAP unpack (classic).
+    Large ``n`` (``n > max_cells_igraph_layout``): ANN neighbors + UMAP on the
+    source embedding (skips igraph ``layout_auto``, which is day-scale at ~1M
+    cells with classic zoom). Zoom is capped to ``large_n_zoom`` unless
+    ``force_zoom=True``.
 
-    ``n_threads`` maps to umap-learn ``n_jobs`` on UMAP unpack (default 4).
+    ``n_threads`` maps to umap-learn ``n_jobs`` (default 4).
     Writes ``reductions/knetl`` or ``reductions/aligned_knetl`` when source is aligned.
     """
     obj = as_obj(x)
@@ -1576,9 +1694,17 @@ def run_knetl(
     X = np.asarray(emb[:, cols], dtype=np.float64)
     n_cells = X.shape[0]
     clock.n_cells = n_cells
-    zoom = int(zoom)
+    zoom_requested = int(zoom)
+    zoom = zoom_requested
     if zoom >= n_cells:
         raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n_cells}).")
+
+    use_large_n = n_cells > int(max_cells_igraph_layout)
+    if use_large_n and not force_zoom and zoom > int(large_n_zoom):
+        zoom = int(large_n_zoom)
+    if zoom >= n_cells:
+        raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n_cells}).")
+    pipeline = "large_n_umap_on_source" if use_large_n else "classic_layout_then_redux"
 
     conditions = None
     if joint:
@@ -1592,33 +1718,30 @@ def run_knetl(
         cmap = dict(zip(cd["cell_id"], cd[col].astype(str)))
         conditions = np.array([cmap[c] for c in cells], dtype=object)
 
-    frm, to, weight, nn_used = _knetl_neighbors(
+    frm, to, weight, nn_used, idx, distm = _knetl_neighbors(
         X,
         zoom,
         joint=bool(joint),
         conditions=conditions,
         neighbor_method=neighbor_method,
         max_cells_full_dist=int(max_cells_full_dist),
+        prefer_ann=use_large_n,
+        n_threads=int(n_threads),
     )
-    if frm.size > int(max_graph_edges):
-        raise ValueError(
-            f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
-            "Lower zoom or raise max_graph_edges."
-        )
 
-    if nn_used == "fnn_chunked":
+    if nn_used in ("fnn_chunked", "ann") and idx is not None and distm is not None:
         try:
             gdir = obj.root / "graphs" / "knetl"
             gdir.mkdir(parents=True, exist_ok=True)
             k = int(zoom) - 1
             write_dense_h5(
-                to.reshape(n_cells, k).astype(np.float64),
+                idx.astype(np.float64),
                 gdir / "knn_index.h5",
                 row_ids=list(cells),
                 col_ids=[f"nn{i}" for i in range(1, k + 1)],
             )
             write_dense_h5(
-                weight.reshape(n_cells, k),
+                distm,
                 gdir / "knn_dist.h5",
                 row_ids=list(cells),
                 col_ids=[f"nn{i}" for i in range(1, k + 1)],
@@ -1636,29 +1759,47 @@ def run_knetl(
         except Exception:
             pass
 
-    lay2, _g = _knetl_igraph_layout(frm, to, weight, cells, dim=2, seed=seed)
-    # Classic scales the igraph layout before optional UMAP/PCA unpack.
-    mu = lay2.mean(axis=0)
-    sd = lay2.std(axis=0, ddof=1)
-    sd[sd == 0] = 1.0
-    lay2 = (lay2 - mu) / sd
-
-    if do_redux:
-        if str(dim_redux).lower() == "pca":
-            from sklearn.decomposition import PCA
-
-            ncomp = min(int(n_components), lay2.shape[1])
-            lay = PCA(n_components=ncomp, random_state=0).fit_transform(lay2)
-        else:
-            lay = _knetl_unpack_umap(
-                lay2,
-                n_components=int(n_components),
-                min_dist=min_dist,
-                spread=spread,
-                n_threads=int(n_threads),
-            )
+    if use_large_n:
+        if idx is None or distm is None:
+            raise RuntimeError("Large-n run_knetl requires neighbor idx/dist matrices.")
+        lay = _knetl_umap_on_source(
+            X,
+            idx,
+            distm,
+            n_components=int(n_components),
+            min_dist=min_dist,
+            spread=spread,
+            n_threads=int(n_threads),
+        )
     else:
-        lay = lay2
+        if frm.size > int(max_graph_edges):
+            raise ValueError(
+                f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
+                "Lower zoom or raise max_graph_edges."
+            )
+        lay2, _g = _knetl_igraph_layout(frm, to, weight, cells, dim=2, seed=seed)
+        # Classic scales the igraph layout before optional UMAP/PCA unpack.
+        mu = lay2.mean(axis=0)
+        sd = lay2.std(axis=0, ddof=1)
+        sd[sd == 0] = 1.0
+        lay2 = (lay2 - mu) / sd
+
+        if do_redux:
+            if str(dim_redux).lower() == "pca":
+                from sklearn.decomposition import PCA
+
+                ncomp = min(int(n_components), lay2.shape[1])
+                lay = PCA(n_components=ncomp, random_state=0).fit_transform(lay2)
+            else:
+                lay = _knetl_unpack_umap(
+                    lay2,
+                    n_components=int(n_components),
+                    min_dist=min_dist,
+                    spread=spread,
+                    n_threads=int(n_threads),
+                )
+        else:
+            lay = lay2
 
     out_name = "aligned_knetl" if aligned else "knetl"
     red = obj.root / "reductions" / out_name
@@ -1675,12 +1816,13 @@ def run_knetl(
             "source": src_name,
             "based_on": src_name,
             "zoom": int(zoom),
+            "zoom_requested": int(zoom_requested),
             "k": int(zoom) - 1,
             "dims": [c + 1 for c in cols],
             "joint": bool(joint),
             "n_cells": len(cells),
             "n_components": int(lay.shape[1]),
-            "pipeline": "classic_layout_then_redux",
+            "pipeline": pipeline,
             "neighbor_method": nn_used,
             "do_redux": bool(do_redux),
             "dim_redux": str(dim_redux),
@@ -1690,14 +1832,16 @@ def run_knetl(
     )
     update_manifest_reduction(obj, modality, out_name, ep, mp)
     clock.finish(
-        msg=f"{out_name} zoom={zoom} nn={nn_used}",
+        msg=f"{out_name} zoom={zoom} nn={nn_used} pipeline={pipeline}",
         arguments={
             "zoom": zoom,
+            "zoom_requested": zoom_requested,
             "source": src_name,
             "dims": [c + 1 for c in cols],
             "joint": bool(joint),
             "do_redux": bool(do_redux),
             "neighbor_method": nn_used,
+            "pipeline": pipeline,
         },
         outputs={"reduction": str(red)},
     )
