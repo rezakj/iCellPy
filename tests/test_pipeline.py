@@ -182,7 +182,9 @@ def test_knetl_fnn_skips_full_dist(tmp_path: Path):
         orig = ssd.cdist
         ssd.cdist = boom  # type: ignore[assignment]
         try:
-            frm, to, w, method = _knetl_neighbors(X, zoom=8, neighbor_method="fnn")
+            frm, to, w, method, _idx, _dist = _knetl_neighbors(
+                X, zoom=8, neighbor_method="fnn"
+            )
         finally:
             ssd.cdist = orig  # type: ignore[assignment]
     finally:
@@ -195,7 +197,9 @@ def test_knetl_fnn_skips_full_dist(tmp_path: Path):
     assert np.isfinite(w).all()
 
     # Small-n auto still uses full dist (classic quirk path)
-    frm2, to2, w2, method2 = _knetl_neighbors(X[:30], zoom=5, neighbor_method="full")
+    frm2, to2, w2, method2, _i2, _d2 = _knetl_neighbors(
+        X[:30], zoom=5, neighbor_method="full"
+    )
     D = real_cdist(X[:30], X[:30])
     assert method2 == "full_dist"
     assert frm2.size == 30 * 4
