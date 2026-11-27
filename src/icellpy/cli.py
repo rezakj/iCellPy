@@ -581,7 +581,9 @@ def _cmd_run_knetl(args: list[str]) -> int:
             "  -joint              per-condition neighbors (incl. self)\n"
             "  -do.redux BOOL      UMAP/PCA unpack of igraph layout (default TRUE)\n"
             "  -dim.redux STR      umap|pca (default umap)\n"
-            "Notes:   Classic layout→UMAP path (matches iCellR2 2.0.5).\n"
+            "Notes:   Classic exact kNN → layout_auto → UMAP unpack\n"
+            "         (matches iCellR2 classic; zoom=400 → k≈399).\n"
+            "         No HNSW/ANN substitute. Atlas-scale may be day-scale.\n"
             "         use=auto prefers aligned_pca. Writes reductions/knetl\n"
             "         or reductions/aligned_knetl.\n"
         )
