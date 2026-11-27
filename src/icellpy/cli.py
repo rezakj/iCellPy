@@ -1014,7 +1014,8 @@ def _cmd_gene_plot(args: list[str]) -> int:
             "Options:\n"
             "  -gene STR           comma-separated genes\n"
             "  -plot.type STR      scatter|violin|boxplot|barplot\n"
-            "  -reduction STR      default umap\n"
+            "  -reduction STR      umap|pca|knetl|aligned_umap|aligned_knetl|…\n"
+            "                      (default umap)\n"
             "  -out PATH\n"
         )
         return 0

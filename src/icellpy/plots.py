@@ -237,6 +237,10 @@ def cluster_plot(
 ) -> Path | object:
     """Plot cells on a reduction. If ``ax`` is given, draw into it and return ``ax``.
 
+    ``reduction`` is any SODA name under ``reductions/`` (same API as UMAP):
+    ``umap``, ``pca``, ``knetl``, ``aligned_umap``, ``aligned_knetl``,
+    ``cgumap``, ``cgpca``, …. Default ``umap``.
+
     ``cell_size`` matches iCellR2/ggplot sizes (default ``0.3``). Small values
     stay visible; values ``>= 5`` are treated as matplotlib scatter areas.
     """
@@ -272,7 +276,13 @@ def cluster_plot(
     else:
         color = pd.Series(["na"] * len(cells))
 
-    title_map = {"cgumap": "CGUMAP", "cgpca": "CGPCA", "cgmap": "CGMAP"}
+    title_map = {
+        "cgumap": "CGUMAP",
+        "cgpca": "CGPCA",
+        "cgmap": "CGMAP",
+        "knetl": "KNetL",
+        "aligned_knetl": "ALIGNED_KNETL",
+    }
     title = title_map.get(str(reduction).lower(), str(reduction).upper())
     xlab = cols[0] if cols else f"{reduction}1"
     ylab = cols[1] if len(cols) > 1 else f"{reduction}2"
@@ -368,15 +378,15 @@ def arrange_cluster_plots(
     obj = as_obj(x)
     if reductions is None:
         # Prefer distinct cgumap/cgpca when present (R captures both before overwrite)
-        reductions = ["pca", "umap", "cgumap", "cgpca"]
+        reductions = ["pca", "umap", "knetl", "cgumap", "cgpca"]
     # Deduce available reductions (keep request order; allow duplicates only if listed)
     reds = []
     for r in reductions:
         if (obj.root / "reductions" / r / "cell_embeddings.h5").is_file():
             reds.append(r)
     if not reds:
-        # fallback: any cgmap twin
-        for r in ("pca", "umap", "cgmap"):
+        # fallback: common layouts
+        for r in ("pca", "umap", "knetl", "cgmap"):
             if (obj.root / "reductions" / r / "cell_embeddings.h5").is_file():
                 reds.append(r)
     if not reds:
@@ -557,6 +567,9 @@ def gene_plot(
     out_file: str | Path | None = "gene_plot.png",
 ) -> Path:
     """Feature plot aligned with iCellR2 ``gene.plot``.
+
+    ``reduction`` is any SODA embedding folder name (same as ``cluster_plot``):
+    ``umap`` (default), ``pca``, ``knetl``, ``aligned_umap``, ``aligned_knetl``, ….
 
     ``plot_type`` is ``scatter`` (default), ``violin``, ``boxplot``, or
     ``barplot``. Aliases: ``box``, ``bar``. Scatter uses ``log2(x+1)`` then a
