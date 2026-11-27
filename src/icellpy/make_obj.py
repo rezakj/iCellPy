@@ -17,7 +17,7 @@ from .soda_layout import ensure_soda_layout
 from .types import Aggregation, AssayHandle, Sample, as_csc_float32, clean_name
 
 # Keep in sync with pyproject.toml / icellpy.__version__ (avoid circular import via __init__).
-_PACKAGE_VERSION = "0.2.5"
+_PACKAGE_VERSION = "0.2.6"
 
 # Shared with iCellR2 make.obj — bump only when on-disk layout contracts change.
 SODA_VERSION = "1.0.0"
