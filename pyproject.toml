@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "icellpy"
-version = "0.2.4"
+version = "0.2.5"
 description = "Large-scale single-cell analysis with on-disk SODA archives (Python companion to iCellR2)"
 readme = "README.md"
 requires-python = ">=3.9"

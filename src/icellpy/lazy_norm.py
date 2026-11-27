@@ -83,15 +83,39 @@ def lazy_source_assay(obj: Any, modality: str, assay_name: str) -> str:
     return str(src)
 
 
+def _barcode_aliases(barcode: str) -> list[str]:
+    """10x gem suffix variants: ``AAA-1`` ↔ ``AAA.1`` (SODA ``clean_name``).
+
+    Only pass the barcode segment — never a full ``sample_barcode`` id (``clean_name``
+    would turn the sample/barcode ``_`` separator into ``.``).
+    """
+    from .types import clean_name
+
+    b = str(barcode)
+    out = [b]
+    cleaned = clean_name(b)
+    if cleaned not in out:
+        out.append(cleaned)
+    if "-" in b:
+        dotted = b.replace("-", ".")
+        if dotted not in out:
+            out.append(dotted)
+    if "." in b:
+        dashed = b.replace(".", "-")
+        if dashed not in out:
+            out.append(dashed)
+    return out
+
+
 def _resolve_sf_vector(
     cell_ids: list[str],
     size_factors: dict[str, float],
 ) -> np.ndarray:
     """Map cell_ids → size factors with barcode / sample-prefix fallbacks.
 
-    Pointer loads sometimes emit raw barcodes while SF keys are
-    ``{sample}_{barcode}`` (or the reverse). Prefer exact matches, then
-    unique barcode-suffix / raw-key matches.
+    Pointer loads sometimes emit raw 10x barcodes (``…-1``) while SF keys are
+    ``{sample}_{clean_name(barcode)}`` (``….1``). Prefer exact matches, then
+    unique barcode-suffix / dash–dot aliases.
     """
     n = len(cell_ids)
     sf = np.full(n, np.nan, dtype=float)
@@ -104,18 +128,23 @@ def _resolve_sf_vector(
     if missing.size == 0:
         return sf
 
-    # Build barcode → key index for SF keys (last "_" segment and full key)
+    # Index SF keys by full id and by barcode-segment aliases (not full-id clean_name)
     by_barcode: dict[str, list[str]] = {}
     for k in size_factors:
         by_barcode.setdefault(k, []).append(k)
-        if "_" in k:
-            by_barcode.setdefault(k.rsplit("_", 1)[-1], []).append(k)
+        bc = k.rsplit("_", 1)[-1] if "_" in k else k
+        for alias in _barcode_aliases(bc):
+            by_barcode.setdefault(alias, []).append(k)
 
     for i in missing.tolist():
         c = cell_ids[i]
         cand = by_barcode.get(c)
-        if not cand and "_" in c:
-            cand = by_barcode.get(c.rsplit("_", 1)[-1])
+        if not cand:
+            bc = c.rsplit("_", 1)[-1] if "_" in c else c
+            for alias in _barcode_aliases(bc):
+                cand = by_barcode.get(alias)
+                if cand:
+                    break
         if not cand:
             continue
         # unique match only

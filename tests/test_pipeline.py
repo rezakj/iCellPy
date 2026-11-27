@@ -157,6 +157,69 @@ def test_tenx_pointer_copy_raw_false(tmp_path: Path, monkeypatch):
     assert set(cells) <= set(obj.cell_data["cell_id"].astype(str))
 
 
+def test_lazy_sf_aligns_tenx_dash_barcodes(tmp_path: Path, monkeypatch):
+    """10x H5 keeps ``-1`` barcodes; cell_data/SF use ``.1`` — load + clust_avg must align."""
+    from icellpy.io_h5 import write_tenx_hdf5
+    from icellpy.object_utils import load_assay_matrix
+    from icellpy.types import clean_name
+
+    monkeypatch.chdir(tmp_path)
+    mat = sparse.csc_matrix(
+        np.array(
+            [[5, 0, 2, 1, 0], [0, 4, 0, 3, 2], [6, 1, 5, 0, 4]],
+            dtype=np.float32,
+        )
+    )
+    # Raw 10x-style barcodes (dash gem suffix) left as-is on disk
+    raw_bcs = [
+        "AAACCTGAGATAGGAG-1",
+        "AAACCTGAGCGGCTTC-1",
+        "AAACCTGAGGAATCGC-1",
+        "AAACCTGAGGACACCA-1",
+        "AAACCTGAGGCCCGTT-1",
+    ]
+    src = tmp_path / "filtered_feature_bc_matrix.h5"
+    write_tenx_hdf5(
+        mat,
+        src,
+        feature_ids=["g1", "g2", "g3"],
+        cell_ids=raw_bcs,
+        overwrite=True,
+    )
+    sample = ic.load10x(src, sample_id="e18_brain", output="virtual", overwrite=True)
+    obj = ic.make_obj(
+        sample,
+        out_dir=tmp_path / "e18_brain",
+        project_name="e18",
+        copy_raw=False,
+        overwrite=True,
+    )
+    # Drop one cell so SF/cell_data are a strict subset of the H5 (atlas filter case)
+    drop = f"{clean_name('e18_brain')}_{clean_name(raw_bcs[-1])}"
+    keep_ids = [c for c in obj.cell_data["cell_id"].astype(str) if c != drop]
+    obj.cell_data = obj.cell_data.loc[obj.cell_data["cell_id"].astype(str).isin(keep_ids)].copy()
+    from icellpy.object_utils import persist_cell_data
+
+    persist_cell_data(obj)
+    obj = ic.norm_data(obj, materialize=False, overwrite=True)
+    from icellpy.lazy_norm import subset_size_factors_to_cells
+
+    subset_size_factors_to_cells(obj, "rna", keep_ids)
+
+    mat2, _feats, cells = load_assay_matrix(obj, "rna", "data", use_cell_data=True)
+    assert mat2.shape[1] == len(keep_ids)
+    assert set(cells) == set(keep_ids)
+    assert all(".1" in c or c.endswith(".1") or "-" not in c.rsplit("_", 1)[-1] for c in cells)
+
+    obj.cell_data["cluster_id"] = ["0", "1", "0", "1"]
+    persist_cell_data(obj)
+    obj = ic.clust_avg_exp(obj, conds_to_avg=None)
+    avg = obj.root / "metadata" / "rna_clust_avg_exp.tsv"
+    assert avg.is_file()
+    tab = pd.read_csv(avg, sep="\t")
+    assert "0" in tab.columns and "1" in tab.columns
+
+
 def test_knetl_fnn_skips_full_dist(tmp_path: Path):
     """Large-n KNetL must use FNN (no n×n cdist)."""
     import json

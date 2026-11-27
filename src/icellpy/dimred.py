@@ -40,7 +40,7 @@ def _iter_hvg_chunks(
     """Yield ``(features×cells CSC, cell_ids, feats)`` HVG chunks from disk."""
     from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
     from .lazy_norm import assay_is_lazy_norm, assay_size_factors, scale_cols_by_sf
-    from .object_utils import assay_h5_paths, resolve_assay_sample_id
+    from .object_utils import assay_cell_ids, assay_h5_paths, resolve_assay_sample_id
     from .types import clean_name
 
     requested = assay_name
@@ -73,8 +73,6 @@ def _iter_hvg_chunks(
             tenx = False
             mat_full, feats, barcodes = read_csc_hdf5(src)
         feats = [clean_name(f) for f in feats]
-        # Keep barcode strings as stored (clean_name turns "_" → "." and breaks
-        # matches against cell_data / size_factors).
         barcodes = [str(c) for c in barcodes]
         fmap = {f: i for i, f in enumerate(feats)}
         row_idx = [fmap[g] for g in genes if g in fmap]
@@ -90,7 +88,8 @@ def _iter_hvg_chunks(
             feat_use = feats_out
 
         sample_id = resolve_assay_sample_id(obj, modality, src, src_assay)
-        pref = [f"{sample_id}_{c}" for c in barcodes]
+        # Match make_obj / qc: clean 10x "-1" → ".1" so ids hit cell_data / SF
+        pref = assay_cell_ids(sample_id, barcodes)
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
             n_raw = sum(1 for c in barcodes if c in keep)

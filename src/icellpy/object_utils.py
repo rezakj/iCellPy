@@ -20,6 +20,19 @@ def as_obj(x: SodaObject | str | Path) -> SodaObject:
     return open_soda(x)
 
 
+def assay_cell_ids(sample_id: str, barcodes: list[str] | tuple[str, ...]) -> list[str]:
+    """Build ``{sample}_{barcode}`` ids the same way as ``make_obj`` / ``qc_stats``.
+
+    10x H5 barcodes keep the gem suffix as ``-1``; SODA cell_data and lazy
+    size-factor keys use ``clean_name`` (``-`` → ``.``). Callers that prefix
+    raw H5 barcodes without cleaning never match ``cell_data`` / SF tables.
+    """
+    from .types import clean_name
+
+    sid = clean_name(sample_id)
+    return [f"{sid}_{clean_name(c)}" for c in barcodes]
+
+
 def unlink_rds(*paths: str | Path) -> None:
     """Remove forbidden legacy ``.rds`` twins from SODA (iCellR2 parity)."""
     for p in paths:
@@ -263,11 +276,13 @@ def load_assay_matrix(
     for p in paths:
         mat, feats, cells = read_csc_hdf5(p)
         sid = resolve_assay_sample_id(obj, modality, p, src_assay)
-        pref = [f"{sid}_{c}" for c in cells]
+        # clean_name barcodes so 10x "-1" matches cell_data / size_factors ".1"
+        pref = assay_cell_ids(sid, cells)
+        raw_clean = [c.rsplit("_", 1)[-1] for c in pref]
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
-            n_raw = sum(1 for c in cells if c in keep)
-            ids = pref if n_pref >= n_raw else list(cells)
+            n_raw = sum(1 for c in raw_clean if c in keep)
+            ids = pref if n_pref >= n_raw else list(raw_clean)
             idx = [i for i, c in enumerate(ids) if c in keep]
             if not idx:
                 # Do not silently keep every barcode when cell_data matched none

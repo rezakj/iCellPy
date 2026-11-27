@@ -32,7 +32,7 @@ def _gene_stats_stream(
     """Accumulate per-gene sum / sumsq / nnz over column chunks (kept cells only)."""
     from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
     from .lazy_norm import assay_size_factors
-    from .object_utils import assay_h5_paths, resolve_assay_sample_id
+    from .object_utils import assay_cell_ids, assay_h5_paths, resolve_assay_sample_id
     from .types import clean_name
 
     paths = assay_h5_paths(obj, modality, assay_name)
@@ -62,7 +62,8 @@ def _gene_stats_stream(
             src,
             "counts" if assay_name in ("data", "counts") else assay_name,
         )
-        pref = [f"{sample_id}_{c}" for c in barcodes]
+        # Match make_obj / qc: clean 10x "-1" → ".1" so ids hit cell_data / SF
+        pref = assay_cell_ids(sample_id, barcodes)
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
             n_raw = sum(1 for c in barcodes if c in keep)
