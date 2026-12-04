@@ -142,7 +142,7 @@ Command:
          cell.filter       filter cells by mito / genes / UMIs / doublets
          down.sample       downsample cells by group
          hto.anno          annotate hashtag oligos (HTO)
-         hto.demux         filter + split HTO singlets (use iCellR2)
+         hto.demux         filter + split HTO singlets
          norm.data         normalize assay
          gene.stats        gene-level stats
          make.gene.model   feature / HVG model (+ optional plot)
@@ -768,6 +768,9 @@ def _cmd_iba(args: list[str]) -> int:
             "dims": "1:30",
             "ba.method": "CPCA",
             "condition.by": "condition_id",
+            "chunk.cells": 30000,
+            "method": "gene.model",
+            "top.rank": 500,
         },
     )
     if _want_help(opts):
@@ -779,27 +782,29 @@ def _cmd_iba(args: list[str]) -> int:
             "  -ba.method STR      CPCA|CCCA (default CPCA)\n"
             "  -condition.by STR   default condition_id\n"
             "  -refit              recompute PCA first\n"
-            "Notes:   CPCA averages neighbor PCs. CCCA streams neighbor-mean\n"
-            "         expression in R (iCellR2 iba -ba.method CCCA); Python\n"
-            "         implements CPCA and writes reductions/aligned_pca.\n"
+            "  -chunk.cells INT    CCCA gather size (default 30000)\n"
+            "Notes:   CPCA averages neighbor PCs. CCCA averages neighbor\n"
+            "         expression → assay iba_ccca → aligned_pca.\n"
         )
         return 0
     from .dimred import iba
 
     dims_raw = _flag1(opts, "dims", "1:30")
     if isinstance(dims_raw, str) and ":" in dims_raw:
-        dims_list = _parse_dims(dims_raw, list(range(1, 31)))
-        dims_n = max(int(d) for d in dims_list) if dims_list else 30
+        dims_arg: int | list[int] = _parse_dims(dims_raw, list(range(1, 31)))
     else:
-        dims_n = _as_int(dims_raw, 30)
+        dims_arg = _as_int(dims_raw, 30)
     print(
         iba(
             _require_soda(opts),
             k=_as_int(_flag1(opts, "k", 10), 10),
-            dims=dims_n,
+            dims=dims_arg,
             ba_method=_flag1(opts, "ba.method", _flag1(opts, "ba_method", "CPCA")),
             condition_by=_flag1(opts, "condition.by", "condition_id"),
             refit=_as_bool(_flag(opts, "refit"), False),
+            method=_flag1(opts, "method", "gene.model"),
+            top_rank=_as_int(_flag1(opts, "top.rank", 500), 500),
+            chunk_cells=_as_int(_flag1(opts, "chunk.cells", 30000), 30000),
         )
     )
     return 0
@@ -1041,28 +1046,113 @@ def _cmd_down_sample(args: list[str]) -> int:
 
 
 def _cmd_hto_anno(args: list[str]) -> int:
-    opts = _parse(args)
+    opts = _parse(
+        args,
+        {
+            "modality": "rna",
+            "hto.pattern": "^CMO|CMO|TotalSeq|Hashtag|hashtag|HTO",
+            "feature.type": "Antibody Capture,Multiplexing Capture",
+            "cov.thr": 10,
+            "assignment.thr": 80,
+            "out.name": "hto_anno",
+            "plot": False,
+            "plot.format": "png",
+        },
+    )
     if _want_help(opts):
-        print("Usage:   icellpy hto.anno -soda PATH [options]\n")
+        print(
+            "Usage:   icellpy hto.anno -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -hto.pattern STR        default CMO|TotalSeq|Hashtag|HTO\n"
+            "  -feature.type STR       comma list or NULL/none (pattern only)\n"
+            "  -cov.thr F              default 10\n"
+            "  -assignment.thr F       default 80 (>= → good.assignment)\n"
+            "  -out.name STEM          default hto_anno\n"
+            "  -plot BOOL              default FALSE\n"
+        )
         return 0
-    from . import hto_anno
+    from .hto import hto_anno
 
-    print(hto_anno(_require_soda(opts)))
+    ft_raw = _flag1(opts, "feature.type", "Antibody Capture,Multiplexing Capture")
+    if str(ft_raw).strip().lower() in {"null", "none", ""}:
+        feature_type = None
+    else:
+        feature_type = [x.strip() for x in str(ft_raw).split(",") if x.strip()]
+    feats_raw = _flag1(opts, "hto.features", None)
+    hto_features = (
+        [x.strip() for x in str(feats_raw).split(",") if x.strip()] if feats_raw else None
+    )
+    print(
+        hto_anno(
+            _require_soda(opts),
+            modality=_flag1(opts, "modality", "rna"),
+            assay_name=_flag1(opts, "assay.name", None),
+            hto_features=hto_features,
+            hto_pattern=_flag1(opts, "hto.pattern", "^CMO|CMO|TotalSeq|Hashtag|hashtag|HTO"),
+            feature_type=feature_type,
+            cov_thr=_as_float(_flag1(opts, "cov.thr", 10), 10.0),
+            assignment_thr=_as_float(_flag1(opts, "assignment.thr", 80), 80.0),
+            out_name=_flag1(opts, "out.name", "hto_anno"),
+            plot=_as_bool(_flag(opts, "plot"), False),
+            plot_format=_flag1(opts, "plot.format", "png"),
+        )
+    )
     return 0
 
 
 def _cmd_hto_demux(args: list[str]) -> int:
-    opts = _parse(args)
+    opts = _parse(
+        args,
+        {
+            "min.percent": 70,
+            "out.format": "10x_dir",
+            "prefix": "RNAs",
+            "subset.cells": False,
+            "write": True,
+            "out.name": "hto_demux",
+        },
+    )
     if _want_help(opts):
         print(
             "Usage:   icellpy hto.demux -soda PATH [options]\n\n"
-            "Notes:   Not implemented in iCellPy yet.\n"
-            "         Use: iCellR2 hto.demux -soda PATH …\n"
+            "Options:\n"
+            "  -min.percent F          keep percent.match > F (default 70)\n"
+            "  -min.coverage F         optional coverage > F\n"
+            "  -keep.good.only BOOL    default FALSE\n"
+            "  -drop.low.cov BOOL      default FALSE\n"
+            "  -subset.cells BOOL      default FALSE\n"
+            "  -out.format STR         10x_dir|tenx_h5 (default 10x_dir)\n"
+            "  -out.dir PATH           default <soda>/hto_split\n"
+            "  -prefix STR             default RNAs\n"
         )
         return 0
-    from .extra import hto_demux
+    from .hto import hto_demux
 
-    print(hto_demux(_require_soda(opts)))
+    min_cov = _flag1(opts, "min.coverage", None)
+    if min_cov is not None and str(min_cov).strip().lower() in {"null", "none", ""}:
+        min_cov = None
+    elif min_cov is not None:
+        min_cov = _as_float(min_cov, None)
+    assigns = _flag1(opts, "assignments", None)
+    assignments = (
+        [x.strip() for x in str(assigns).split(",") if x.strip()] if assigns else None
+    )
+    print(
+        hto_demux(
+            _require_soda(opts),
+            min_percent=_as_float(_flag1(opts, "min.percent", 70), 70.0),
+            min_coverage=min_cov,
+            keep_good_only=_as_bool(_flag(opts, "keep.good.only"), False),
+            drop_low_cov=_as_bool(_flag(opts, "drop.low.cov"), False),
+            assignments=assignments,
+            subset_cells=_as_bool(_flag(opts, "subset.cells"), False),
+            write=_as_bool(_flag(opts, "write"), True),
+            out_dir=_flag1(opts, "out.dir", None),
+            out_format=_flag1(opts, "out.format", "10x_dir"),
+            prefix=_flag1(opts, "prefix", "RNAs"),
+            out_name=_flag1(opts, "out.name", "hto_demux"),
+        )
+    )
     return 0
 
 

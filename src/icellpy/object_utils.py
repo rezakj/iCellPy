@@ -279,10 +279,12 @@ def load_assay_matrix(
         # clean_name barcodes so 10x "-1" matches cell_data / size_factors ".1"
         pref = assay_cell_ids(sid, cells)
         raw_clean = [c.rsplit("_", 1)[-1] for c in pref]
+        raw = [str(c) for c in cells]
         if keep is not None:
-            n_pref = sum(1 for c in pref if c in keep)
-            n_raw = sum(1 for c in raw_clean if c in keep)
-            ids = pref if n_pref >= n_raw else list(raw_clean)
+            # Prefer prefixed ids when they match; else barcodes already stored
+            # as full cell_ids (materialized single-file ``data`` / iba_ccca).
+            candidates = (pref, list(raw_clean), raw)
+            ids = max(candidates, key=lambda xs: sum(1 for c in xs if c in keep))
             idx = [i for i, c in enumerate(ids) if c in keep]
             if not idx:
                 # Do not silently keep every barcode when cell_data matched none
@@ -292,6 +294,7 @@ def load_assay_matrix(
             ids = [ids[i] for i in idx]
         else:
             ids = pref
+
         if feats0 is None:
             feats0 = list(feats)
         elif list(feats) != feats0:
