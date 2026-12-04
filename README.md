@@ -8,11 +8,47 @@ Python companion to **iCellR2**. Same **SODA** layout (HDF5 assays/embeddings, T
 - Docs / dashboard: https://rezakj.github.io/iCellR2/
 - Source: https://github.com/rezakj/iCellPy
 
+## Install
+
+Use **Python 3.9+** (`python3`). Prefer a virtual environment so package installs stay isolated:
+
 ```bash
-python3 -m pip install "icellpy[umap,knetl]"
-# or from a checkout:
-python3 -m pip install -e ".[umap,knetl]"
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python3 -m pip install -U pip
 ```
+
+**From PyPI (recommended):**
+
+```bash
+# core only (PCA, clustering helpers, I/O, most plots)
+python3 -m pip install icellpy
+
+# typical analysis stack — extras pull optional deps:
+#   umap  → umap-learn (run_umap / UMAP plots)
+#   knetl → igraph + umap-learn (run_knetl graph embedding)
+python3 -m pip install "icellpy[umap,knetl]"
+
+# everything optional (umap + knetl + CLI typer + louvain/networkx clustering)
+python3 -m pip install "icellpy[all]"
+```
+
+**From GitHub (tip of `main`):**
+
+```bash
+python3 -m pip install "icellpy[umap,knetl] @ git+https://github.com/rezakj/iCellPy.git@main"
+```
+
+**Editable checkout (develop against a local clone):**
+
+```bash
+git clone https://github.com/rezakj/iCellPy.git
+cd iCellPy
+python3 -m pip install -e ".[umap,knetl]"
+# or: python3 -m pip install -e ".[dev,umap,knetl]"  # + pytest/ruff
+```
+
+## Quick start
 
 ```python
 import icellpy as ic
