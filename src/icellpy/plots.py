@@ -237,6 +237,10 @@ def cluster_plot(
 ) -> Path | object:
     """Plot cells on a reduction. If ``ax`` is given, draw into it and return ``ax``.
 
+    ``reduction`` is any SODA name under ``reductions/`` (same API as UMAP):
+    ``umap``, ``pca``, ``knetl``, ``aligned_umap``, ``aligned_knetl``,
+    ``cgumap``, ``cgpca``, …. Default ``umap``.
+
     ``cell_size`` matches iCellR2/ggplot sizes (default ``0.3``). Small values
     stay visible; values ``>= 5`` are treated as matplotlib scatter areas.
     """
@@ -272,7 +276,13 @@ def cluster_plot(
     else:
         color = pd.Series(["na"] * len(cells))
 
-    title_map = {"cgumap": "CGUMAP", "cgpca": "CGPCA", "cgmap": "CGMAP"}
+    title_map = {
+        "cgumap": "CGUMAP",
+        "cgpca": "CGPCA",
+        "cgmap": "CGMAP",
+        "knetl": "KNetL",
+        "aligned_knetl": "ALIGNED_KNETL",
+    }
     title = title_map.get(str(reduction).lower(), str(reduction).upper())
     xlab = cols[0] if cols else f"{reduction}1"
     ylab = cols[1] if len(cols) > 1 else f"{reduction}2"
@@ -368,15 +378,15 @@ def arrange_cluster_plots(
     obj = as_obj(x)
     if reductions is None:
         # Prefer distinct cgumap/cgpca when present (R captures both before overwrite)
-        reductions = ["pca", "umap", "cgumap", "cgpca"]
+        reductions = ["pca", "umap", "knetl", "cgumap", "cgpca"]
     # Deduce available reductions (keep request order; allow duplicates only if listed)
     reds = []
     for r in reductions:
         if (obj.root / "reductions" / r / "cell_embeddings.h5").is_file():
             reds.append(r)
     if not reds:
-        # fallback: any cgmap twin
-        for r in ("pca", "umap", "cgmap"):
+        # fallback: common layouts
+        for r in ("pca", "umap", "knetl", "cgmap"):
             if (obj.root / "reductions" / r / "cell_embeddings.h5").is_file():
                 reds.append(r)
     if not reds:
@@ -543,13 +553,44 @@ def _draw_grouped(ax, groups: list[np.ndarray], labels: list[str], kind: str, ti
     _open_axes(ax, ink=ink)
 
 
+def _gene_plot_resolve_ids(
+    requested: list[str],
+    *,
+    meta_cols: set[str],
+    assay_feats: set[str],
+) -> list[dict]:
+    """Resolve gene / ``meta:`` / plain cell_data column requests (R tip)."""
+    out: list[dict] = []
+    for raw in requested:
+        g = str(raw).strip()
+        if not g:
+            continue
+        forced = g.lower().startswith("meta:")
+        if forced:
+            col = g.split(":", 1)[1].strip()
+            if col not in meta_cols:
+                raise ValueError(f"meta:{col} not found in cell_data columns.")
+            out.append({"label": g, "col": col, "source": "meta"})
+            continue
+        if g in meta_cols:
+            # Plain name colliding with a gene prefers metadata (R tip)
+            out.append({"label": g, "col": g, "source": "meta"})
+            continue
+        if g in assay_feats:
+            out.append({"label": g, "col": g, "source": "assay"})
+            continue
+        out.append({"label": g, "col": g, "source": "missing"})
+    return out
+
+
 def gene_plot(
     x: SodaObject | str | Path,
     *,
-    genes: list[str],
+    genes: list[str] | str | None = None,
+    gene: list[str] | str | None = None,
     modality: str = "rna",
     assay_name: str = "data",
-    reduction: str = "umap",
+    reduction: str | None = None,
     scale_rows: bool = True,
     plot_type: str = "scatter",
     cell_size: float = 0.2,
@@ -558,10 +599,11 @@ def gene_plot(
 ) -> Path:
     """Feature plot aligned with iCellR2 ``gene.plot``.
 
-    ``plot_type`` is ``scatter`` (default), ``violin``, ``boxplot``, or
-    ``barplot``. Aliases: ``box``, ``bar``. Scatter uses ``log2(x+1)`` then a
-    per-gene z-score (clipped ±2.5, positive values remapped to [0, 1],
-    grey→red). Violin, box, and bar stay on ``log2(x+1)``.
+    Supports ``meta:COL`` and plain ``cell_data`` column names (R 2.0.26).
+    ``reduction`` is any SODA embedding folder. If ``plot_type`` is an
+    embedding name (``umap``, ``knetl``, ``aligned_umap``, …) it is treated
+    as the reduction (R tip ``plot.type``). Style kinds: ``scatter`` /
+    ``violin`` / ``boxplot`` / ``barplot``.
     """
     import math
 
@@ -573,28 +615,100 @@ def gene_plot(
     from .object_utils import load_assay_matrix
 
     obj = as_obj(x)
-    mat, feats, acells = load_assay_matrix(obj, modality, assay_name, use_cell_data=True)
+    raw = genes if genes is not None else gene
+    if raw is None:
+        raise ValueError("Pass genes= or gene= (ids and/or meta:COL).")
+    if isinstance(raw, str):
+        requested = [g.strip() for g in raw.split(",") if g.strip()]
+    else:
+        requested = [str(g).strip() for g in raw if str(g).strip()]
+
+    cd0 = obj.cell_data
+    meta_cols = set(map(str, cd0.columns)) if cd0 is not None and not cd0.empty else set()
+
+    # Resolve plot_type vs reduction (R tip: plot.type can be embedding name)
+    emb_names = {
+        "umap", "pca", "tsne", "knetl", "cgumap", "cgpca", "ptumap",
+        "aligned_umap", "aligned_pca", "aligned_tsne", "aligned_knetl", "aligned_cgumap",
+    }
+    pt = str(plot_type).lower()
+    style_aliases = {"box": "boxplot", "bar": "barplot", "auto": "scatter", "scatter": "scatter"}
+    if pt in emb_names:
+        reduction = pt if reduction is None else reduction
+        style = "scatter"
+    else:
+        style = style_aliases.get(pt, pt)
+        if reduction is None:
+            reduction = "umap"
+    if style not in ("scatter", "violin", "boxplot", "barplot"):
+        raise ValueError("plot_type must be scatter/violin/boxplot/barplot or an embedding name.")
+
+    need_assay = True
+    resolved_preview = _gene_plot_resolve_ids(
+        requested, meta_cols=meta_cols, assay_feats=set()
+    )
+    if resolved_preview and all(r["source"] == "meta" for r in resolved_preview):
+        need_assay = False
+        mat, feats, acells = None, [], []
+        if "cell_id" in cd0.columns:
+            acells = cd0["cell_id"].astype(str).tolist()
+        else:
+            acells = cd0.index.astype(str).tolist()
+    else:
+        mat, feats, acells = load_assay_matrix(obj, modality, assay_name, use_cell_data=True)
+
     fmap = {f: i for i, f in enumerate(feats)}
-
-    requested = list(genes)
-    genes = [g for g in requested if g in fmap]
-    missing = [g for g in requested if g not in fmap]
+    resolved = _gene_plot_resolve_ids(
+        requested, meta_cols=meta_cols, assay_feats=set(fmap)
+    )
+    missing = [r["label"] for r in resolved if r["source"] == "missing"]
+    resolved = [r for r in resolved if r["source"] != "missing"]
     if missing:
-        print(f"gene_plot: genes not found (skipped): {', '.join(missing)}", flush=True)
-    if not genes:
-        raise ValueError("None of the requested genes were found in the assay.")
-    plot_type = {"box": "boxplot", "bar": "barplot"}.get(str(plot_type), str(plot_type))
-    if plot_type not in ("scatter", "violin", "boxplot", "barplot"):
-        raise ValueError("plot_type must be scatter, violin, boxplot, or barplot.")
+        print(f"gene_plot: not found (skipped): {', '.join(missing)}", flush=True)
+    if not resolved:
+        raise ValueError("None of the requested genes/meta columns were found.")
 
-    if plot_type != "scatter":
+    has_meta = any(r["source"] == "meta" for r in resolved)
+    has_assay = any(r["source"] == "assay" for r in resolved)
+    if has_meta and has_assay:
+        # Allow mix of continuous meta + genes; reject discrete meta with genes
+        for r in resolved:
+            if r["source"] != "meta":
+                continue
+            col = r["col"]
+            series = cd0[col]
+            if series.dtype == object or str(series.dtype).startswith("string"):
+                # known continuous numeric-like colnames ok if convertible
+                if col not in {
+                    "nGenes", "UMIs", "mito.percent", "doublet.score",
+                } and not pd.api.types.is_numeric_dtype(series):
+                    raise ValueError(
+                        "Cannot mix discrete meta columns with assay genes in one gene_plot call."
+                    )
+
+    do_scale = bool(scale_rows) and not has_meta  # R: no z-score for meta-only / meta plots
+
+    def _values_for(r: dict, cell_order: list[str]) -> np.ndarray:
+        if r["source"] == "meta":
+            cd = cd0.set_index("cell_id", drop=False) if "cell_id" in cd0.columns else cd0
+            vals = pd.to_numeric(cd.loc[cell_order, r["col"]], errors="coerce").to_numpy(dtype=float)
+            return vals
+        assert mat is not None
+        cmap_local = {c: i for i, c in enumerate(acells)}
+        idx = [cmap_local[c] for c in cell_order]
+        return _log2p1(np.asarray(mat[fmap[r["col"]], idx].todense()).ravel())
+
+    if style != "scatter":
+        if has_meta:
+            raise ValueError("Discrete/meta columns are only supported for embedding scatter.")
         if "cluster_id" not in obj.cell_data.columns:
             raise ValueError("violin, boxplot, and barplot need cluster_id. Run iclust() first.")
         cd = obj.cell_data.set_index("cell_id", drop=False)
         keep = [i for i, c in enumerate(acells) if c in cd.index]
-        cl = cd.loc[[acells[i] for i in keep], "cluster_id"].astype(str).to_numpy()
+        cell_order = [acells[i] for i in keep]
+        cl = cd.loc[cell_order, "cluster_id"].astype(str).to_numpy()
         labels = _cluster_order(cl)
-        n = len(genes)
+        n = len(resolved)
         ncols = min(3, n)
         nrows = int(math.ceil(n / ncols))
         fig, axes = plt.subplots(
@@ -603,36 +717,47 @@ def gene_plot(
         fig.patch.set_facecolor("white")
         if n > 1:
             fig.suptitle("Gene expression", fontweight="bold", color="#2C2C2C", fontsize=13)
-        for i, g in enumerate(genes):
-            vals = _log2p1(np.asarray(mat[fmap[g], keep].todense()).ravel())
+        for i, r in enumerate(resolved):
+            vals = _values_for(r, cell_order)
             groups = [vals[cl == lab] for lab in labels]
             _draw_grouped(
                 axes[i // ncols][i % ncols],
                 groups,
                 labels,
-                plot_type,
-                g if n > 1 else g,
+                style,
+                r["label"],
                 "log2 expression",
             )
         for j in range(n, nrows * ncols):
             axes[j // ncols][j % ncols].set_visible(False)
-        path = _out(obj, out_file, f"gene_{plot_type}.png")
+        path = _out(obj, out_file, f"gene_{style}.png")
         fig.tight_layout()
         fig.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")
         plt.close(fig)
         return path
 
-    emb, cells, _ = read_dense_h5(obj.root / "reductions" / reduction / "cell_embeddings.h5")
+    emb_path = obj.root / "reductions" / str(reduction) / "cell_embeddings.h5"
+    if not emb_path.is_file():
+        raise FileNotFoundError(f"No embeddings at {emb_path}")
+    emb, cells, _ = read_dense_h5(emb_path)
     amap = {c: i for i, c in enumerate(acells)}
     keep_cells = [i for i, c in enumerate(cells) if c in amap]
-    order = [amap[cells[i]] for i in keep_cells]
-    emb = emb[keep_cells, :]
+    if not keep_cells and has_meta and not need_assay:
+        # meta-only: align embedding cells to cell_data
+        cd = cd0.set_index("cell_id", drop=False) if "cell_id" in cd0.columns else cd0
+        keep_cells = [i for i, c in enumerate(cells) if c in cd.index]
+        cell_order = [cells[i] for i in keep_cells]
+        emb = emb[keep_cells, :]
+    else:
+        cell_order = [acells[amap[cells[i]]] for i in keep_cells]
+        # map embedding cells through assay cell ids
+        cell_order = [cells[i] for i in keep_cells]
+        emb = emb[keep_cells, :]
 
-    n = len(genes)
+    n = len(resolved)
     cmap = _expr_cmap()
     ncols = min(3, n)
     nrows = int(math.ceil(n / ncols))
-    # ggplot size ≈ area; cell_size 0.2 → small markers like R default
     pt_s = max(0.4, float(cell_size) * 8.0)
     ink, mute = "#2C2C2C", "#6B6B6B"
     fig, axes = plt.subplots(
@@ -642,44 +767,39 @@ def gene_plot(
     if n > 1:
         fig.suptitle("Gene expression", fontweight="bold", color=ink, fontsize=13, y=0.995)
     last_sc = None
-    for i, g in enumerate(genes):
+    cname = "expr"
+    for i, r in enumerate(resolved):
         ax = axes[i // ncols][i % ncols]
-        vals = _log2p1(np.asarray(mat[fmap[g], order].todense()).ravel())
-        if scale_rows and vals.size > 1:
+        vals = _values_for(r, cell_order)
+        use_z = do_scale and r["source"] == "assay" and vals.size > 1
+        if use_z:
             vals_plot = _positive_z_01(_r_zscore(vals))
             sc = ax.scatter(
-                emb[:, 0],
-                emb[:, 1],
-                c=vals_plot,
-                s=pt_s,
-                cmap=cmap,
-                vmin=0.0,
-                vmax=1.0,
-                alpha=float(cell_transparency),
-                linewidths=0,
-                rasterized=True,
+                emb[:, 0], emb[:, 1], c=vals_plot, s=pt_s, cmap=cmap,
+                vmin=0.0, vmax=1.0, alpha=float(cell_transparency),
+                linewidths=0, rasterized=True,
             )
             last_sc = sc
             cname = "z"
         else:
-            lo, hi = np.quantile(vals, [0.01, 0.99])
+            finite = vals[np.isfinite(vals)]
+            if finite.size:
+                lo, hi = np.quantile(finite, [0.01, 0.99])
+            else:
+                lo, hi = 0.0, 1.0
             if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
-                lo, hi = float(np.min(vals)), float(np.max(vals) + 1e-8)
+                lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals) + 1e-8)
             sc = ax.scatter(
-                emb[:, 0],
-                emb[:, 1],
-                c=vals,
-                s=pt_s,
-                cmap=cmap,
-                vmin=lo,
-                vmax=hi,
-                alpha=float(cell_transparency),
-                linewidths=0,
-                rasterized=True,
+                emb[:, 0], emb[:, 1], c=vals, s=pt_s, cmap=cmap,
+                vmin=lo, vmax=hi, alpha=float(cell_transparency),
+                linewidths=0, rasterized=True,
             )
             last_sc = sc
-            cname = "expr"
-        ax.set_title(g, fontsize=11, fontweight="bold", color=ink)
+            cname = r["col"] if r["source"] == "meta" else "expr"
+        title = r["label"]
+        if r["source"] == "meta" and not title.lower().startswith("meta:"):
+            title = f"meta:{r['col']}"
+        ax.set_title(title, fontsize=11, fontweight="bold", color=ink)
         ax.set_xlabel(f"{reduction}1", color=ink, fontsize=11)
         ax.set_ylabel(f"{reduction}2", color=ink, fontsize=11)
         _open_axes(ax, ink=ink, mute=mute)
@@ -688,7 +808,7 @@ def gene_plot(
     fig.tight_layout()
     if last_sc is not None:
         cbar = fig.colorbar(last_sc, ax=axes.ravel().tolist(), fraction=0.025, pad=0.02)
-        cbar.set_label(cname if scale_rows else "expr", fontsize=10)
+        cbar.set_label(cname, fontsize=10)
         cbar.outline.set_visible(False)
     path = _out(obj, out_file, "gene_plot.png")
     fig.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")
@@ -1082,6 +1202,210 @@ def pseudotime_arrows(
     fig.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return path
+
+
+def doublets_plot(
+    x: SodaObject | str | Path,
+    *,
+    out_name: str | Path = "doublets_plot",
+    format: str | list[str] = ("png", "html"),
+    group_by: str = "condition_id",
+    max_cells: int = 500000,
+    bins: int = 60,
+    width: float = 12,
+    height: float = 10,
+    dpi: int = 300,
+    seed: int = 1,
+    verbose: bool = True,
+) -> dict[str, Path]:
+    """2×2 doublet diagnostics (iCellR2 ``doublets.plot``).
+
+    Panels: nGenes×log10(UMI) by score, score by group, nGenes×UMI by score,
+    score histogram. Auto-merges ``metadata/qc/doublets.tsv`` when needed.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+
+    from .doublets import ensure_doublet_cols, load_doublets_threshold
+
+    obj = as_obj(x)
+    obj, _loaded, _path = ensure_doublet_cols(obj, persist=True)
+    cd = obj.cell_data.copy()
+    if cd.empty:
+        raise ValueError("'cell_data' is empty.")
+    need = ["doublet.score", "nGenes", "UMIs"]
+    miss = [c for c in need if c not in cd.columns]
+    if miss:
+        raise ValueError(
+            f"Missing columns in cell_data: {miss}. "
+            "Run qc_stats() and run_doublets() (or keep metadata/qc/doublets.tsv)."
+        )
+    if "doublet" not in cd.columns:
+        cd["doublet"] = pd.NA
+    if group_by not in cd.columns:
+        cd[group_by] = "all"
+    if "cell_id" not in cd.columns:
+        cd["cell_id"] = cd.index.astype(str)
+
+    cond = cd[group_by].astype(str).to_numpy()
+    cond = np.where((cond == "nan") | (cond == "") | (cond == "None"), "all", cond)
+    scores = pd.to_numeric(cd["doublet.score"], errors="coerce").to_numpy(dtype=float)
+    scores = np.clip(scores, 0.0, 1.0)
+    umis = pd.to_numeric(cd["UMIs"], errors="coerce").to_numpy(dtype=float)
+    ngenes = pd.to_numeric(cd["nGenes"], errors="coerce").to_numpy(dtype=float)
+    dbl = cd["doublet"].astype(str).to_numpy()
+    dbl = np.where(np.isin(dbl, ["singlet", "doublet"]), dbl, None)
+
+    df = pd.DataFrame(
+        {
+            "cell_id": cd["cell_id"].astype(str).to_numpy(),
+            "condition_id": cond,
+            "nGenes": ngenes,
+            "UMIs": umis,
+            "doublet.score": scores,
+            "doublet": dbl,
+            "log10_UMI": np.log10(np.maximum(umis, 1.0)),
+        }
+    )
+    df = df.dropna(subset=["nGenes", "UMIs", "doublet.score"])
+
+    n_all = len(df)
+    if n_all > int(max_cells):
+        rng = np.random.default_rng(int(seed))
+        keep = rng.choice(n_all, size=int(max_cells), replace=False)
+        df = df.iloc[np.sort(keep)].reset_index(drop=True)
+
+    called = df["doublet"].astype(str).eq("doublet").to_numpy()
+    n_call = int(called.sum())
+    pct = 100.0 * n_call / max(len(df), 1)
+    thr = load_doublets_threshold(obj)
+    if thr is None and n_call > 0:
+        thr = float(np.nanmin(df.loc[called, "doublet.score"]))
+
+    stem = Path(out_name)
+    if stem.suffix.lower() in {".html", ".pdf", ".png", ".svg"}:
+        stem = stem.with_suffix("")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(format, str):
+        formats = [format.lower()]
+    else:
+        formats = [str(f).lower() for f in format]
+    formats = list(dict.fromkeys(formats))
+    ok = {"html", "pdf", "png", "svg"}
+    bad = [f for f in formats if f not in ok]
+    if bad:
+        raise ValueError(f"Unknown format(s): {bad}. Use: {sorted(ok)}")
+    if not formats:
+        formats = ["png", "html"]
+
+    score_cmap = LinearSegmentedColormap.from_list(
+        "dbl_score", ["#E8E8E8", "#F4A582", "#B2182B"]
+    )
+    ink = "#1F1F1F"
+    written: dict[str, Path] = {}
+
+    def _static_figure():
+        fig, axes = plt.subplots(2, 2, figsize=(width, height))
+        ax_a, ax_b, ax_c, ax_d = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+        sc = ax_a.scatter(
+            df["nGenes"], df["log10_UMI"], c=df["doublet.score"],
+            s=4, cmap=score_cmap, vmin=0, vmax=1, linewidths=0, alpha=0.75,
+        )
+        if n_call:
+            ax_a.scatter(
+                df.loc[called, "nGenes"], df.loc[called, "log10_UMI"],
+                s=12, facecolors="none", edgecolors="#1B1B1B", linewidths=0.6,
+            )
+        fig.colorbar(sc, ax=ax_a, fraction=0.046, pad=0.04).set_label("score", color=ink)
+        thr_txt = f"thr={thr:.3g}" if thr is not None and np.isfinite(thr) else "thr=NA"
+        ax_a.set_title(
+            f"nGenes × log10(UMI)  ·  {n_call} called ({pct:.1f}%)  ·  {thr_txt}",
+            loc="left", fontsize=9, fontweight="bold", color=ink,
+        )
+        ax_a.set_xlabel("nGenes")
+        ax_a.set_ylabel("log10(UMI)")
+
+        order = list(dict.fromkeys(df["condition_id"].astype(str)))
+        data = [df.loc[df["condition_id"] == c, "doublet.score"].to_numpy() for c in order]
+        ax_b.boxplot(data, showfliers=False)
+        ax_b.set_xticks(range(1, len(order) + 1))
+        ax_b.set_xticklabels(order, rotation=35, ha="right")
+        if thr is not None and np.isfinite(thr):
+            ax_b.axhline(thr, color="#B2182B", ls="--", lw=1)
+        ax_b.set_ylim(0, 1)
+        ax_b.set_title("Score by group", loc="left", fontsize=9, fontweight="bold", color=ink)
+
+        sc2 = ax_c.scatter(
+            df["nGenes"], df["UMIs"], c=df["doublet.score"],
+            s=4, cmap=score_cmap, vmin=0, vmax=1, linewidths=0, alpha=0.75,
+        )
+        if n_call:
+            ax_c.scatter(
+                df.loc[called, "nGenes"], df.loc[called, "UMIs"],
+                s=12, facecolors="none", edgecolors="#1B1B1B", linewidths=0.6,
+            )
+        fig.colorbar(sc2, ax=ax_c, fraction=0.046, pad=0.04).set_label("score", color=ink)
+        ax_c.set_title("nGenes × UMIs", loc="left", fontsize=9, fontweight="bold", color=ink)
+        ax_c.set_xlabel("nGenes")
+        ax_c.set_ylabel("UMIs")
+
+        ax_d.hist(
+            [df.loc[~called, "doublet.score"], df.loc[called, "doublet.score"]],
+            bins=int(bins), stacked=True, color=["#BDBDBD", "#1B1B1B"], label=["other", "called"],
+        )
+        if thr is not None and np.isfinite(thr):
+            ax_d.axvline(thr, color="#B2182B", ls="--", lw=1)
+        ax_d.set_xlim(0, 1)
+        ax_d.set_title("Score histogram", loc="left", fontsize=9, fontweight="bold", color=ink)
+        ax_d.legend(fontsize=8, frameon=False)
+        fig.tight_layout()
+        return fig
+
+    static = [f for f in formats if f in {"pdf", "png", "svg"}]
+    if static:
+        fig = _static_figure()
+        for fmt in static:
+            fpath = Path(str(stem) + f".{fmt}")
+            if fmt == "png":
+                fig.savefig(fpath, dpi=dpi, bbox_inches="tight")
+            else:
+                fig.savefig(fpath, bbox_inches="tight")
+            written[fmt] = fpath
+        plt.close(fig)
+
+    if "html" in formats:
+        # Lightweight HTML: embed PNG if written, else write a small plotly-free page
+        fhtml = Path(str(stem) + ".html")
+        png = written.get("png")
+        if png is None:
+            fig = _static_figure()
+            png = Path(str(stem) + ".png")
+            fig.savefig(png, dpi=dpi, bbox_inches="tight")
+            plt.close(fig)
+            written.setdefault("png", png)
+        thr_txt = f"{thr:.4g}" if thr is not None and np.isfinite(thr) else "NA"
+        fhtml.write_text(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<title>doublets.plot</title></head><body>"
+            f"<h2>Doublet diagnostics</h2>"
+            f"<p>Called {n_call} / {len(df)} ({pct:.1f}%). Threshold={thr_txt}.</p>"
+            f"<img src='{png.name}' style='max-width:100%;'/>"
+            "</body></html>",
+            encoding="utf-8",
+        )
+        written["html"] = fhtml
+
+    if verbose:
+        print(
+            f"doublets_plot: called={n_call}/{len(df)} ({pct:.1f}%) "
+            f"wrote={', '.join(p.name for p in written.values())}",
+            flush=True,
+        )
+    return written
 
 
 def stats_plot(

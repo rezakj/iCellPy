@@ -453,18 +453,18 @@ def cell_cycle(x, **kwargs) -> SodaObject:
     return _cell_cycle(x, **kwargs)
 
 
-def hto_anno(x, **kwargs) -> SodaObject:
-    raise NotImplementedError(
-        "hto_anno is not implemented in iCellPy yet; "
-        "use iCellR2::hto.anno() or `iCellR2 hto.anno` (streamed SODA HTO demux)."
-    )
+def hto_anno(*args, **kwargs):
+    """Annotate HTOs (iCellR2 ``hto.anno``). See :mod:`icellpy.hto`."""
+    from .hto import hto_anno as _hto_anno
+
+    return _hto_anno(*args, **kwargs)
 
 
-def hto_demux(x, **kwargs) -> SodaObject:
-    raise NotImplementedError(
-        "hto_demux is not implemented in iCellPy yet; "
-        "use iCellR2::hto.demux() or `iCellR2 hto.demux` (streamed on-disk HTO split)."
-    )
+def hto_demux(*args, **kwargs):
+    """Filter HTO assignments and split RNA (iCellR2 ``hto.demux``)."""
+    from .hto import hto_demux as _hto_demux
+
+    return _hto_demux(*args, **kwargs)
 
 
 def Rphenograph(x, **kwargs):

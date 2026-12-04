@@ -230,7 +230,7 @@ def open_soda(path: str | Path, modality: str | None = None) -> SodaObject:
         for key, val in man["multimodal"].items():
             multimodal.setdefault(key, val)
 
-    return SodaObject(
+    obj = SodaObject(
         root=root,
         manifest=man,
         cell_data=cell_data,
@@ -239,3 +239,11 @@ def open_soda(path: str | Path, modality: str | None = None) -> SodaObject:
         modalities=modalities,
         multimodal=multimodal,
     )
+    # Match R open.soda: merge doublet columns from metadata/qc/doublets.tsv
+    try:
+        from .doublets import ensure_doublet_cols
+
+        obj, _loaded, _path = ensure_doublet_cols(obj, persist=False)
+    except Exception:
+        pass
+    return obj

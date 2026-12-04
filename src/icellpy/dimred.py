@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 import pandas as pd
+from scipy import sparse as sp
 
 from .features import load_gene_model
 from .benchmark import ToolClock
@@ -40,7 +43,7 @@ def _iter_hvg_chunks(
     """Yield ``(features×cells CSC, cell_ids, feats)`` HVG chunks from disk."""
     from .io_h5 import iter_tenx_col_chunks, peek_tenx_h5, resolve_tenx_source
     from .lazy_norm import assay_is_lazy_norm, assay_size_factors, scale_cols_by_sf
-    from .object_utils import assay_h5_paths, resolve_assay_sample_id
+    from .object_utils import assay_cell_ids, assay_h5_paths, resolve_assay_sample_id
     from .types import clean_name
 
     requested = assay_name
@@ -73,8 +76,6 @@ def _iter_hvg_chunks(
             tenx = False
             mat_full, feats, barcodes = read_csc_hdf5(src)
         feats = [clean_name(f) for f in feats]
-        # Keep barcode strings as stored (clean_name turns "_" → "." and breaks
-        # matches against cell_data / size_factors).
         barcodes = [str(c) for c in barcodes]
         fmap = {f: i for i, f in enumerate(feats)}
         row_idx = [fmap[g] for g in genes if g in fmap]
@@ -90,7 +91,8 @@ def _iter_hvg_chunks(
             feat_use = feats_out
 
         sample_id = resolve_assay_sample_id(obj, modality, src, src_assay)
-        pref = [f"{sample_id}_{c}" for c in barcodes]
+        # Match make_obj / qc: clean 10x "-1" → ".1" so ids hit cell_data / SF
+        pref = assay_cell_ids(sample_id, barcodes)
         if keep is not None:
             n_pref = sum(1 for c in pref if c in keep)
             n_raw = sum(1 for c in barcodes if c in keep)
@@ -1169,44 +1171,127 @@ def run_pseudotime(
     return reload(obj)
 
 
+def _iba_knn_by_condition(emb: np.ndarray, cond: np.ndarray, k: int) -> np.ndarray:
+    """Per-condition kNN (shape n_cells × k*n_conditions), matching R tip."""
+    from sklearn.neighbors import NearestNeighbors
+
+    levels = list(dict.fromkeys(cond.tolist()))
+    k = int(k)
+    blocks = []
+    for lev in levels:
+        sel = np.flatnonzero(cond == lev)
+        kk = min(k, int(sel.size))
+        if kk < 1:
+            raise ValueError(f"Condition {lev!r} has no cells for iba knn.")
+        if kk == 1:
+            idx = np.full((emb.shape[0], 1), sel[0], dtype=np.int64)
+        else:
+            nn = NearestNeighbors(n_neighbors=kk, algorithm="auto")
+            nn.fit(emb[sel])
+            idx = sel[nn.kneighbors(emb, return_distance=False)]
+        if kk < k:
+            pad = np.repeat(idx[:, [kk - 1]], k - kk, axis=1)
+            idx = np.concatenate([idx, pad], axis=1)
+        blocks.append(idx)
+    return np.concatenate(blocks, axis=1)
+
+
+def _iba_store_aligned(
+    obj: SodaObject,
+    *,
+    modality: str,
+    emb: np.ndarray,
+    cells: list[str],
+    ba_method: str,
+    k: int,
+    dims: list[int],
+    n_cond: int,
+    condition_by: str,
+) -> SodaObject:
+    name = "aligned_pca"
+    red = obj.root / "reductions" / name
+    red.mkdir(parents=True, exist_ok=True)
+    ep = red / "cell_embeddings.h5"
+    mp = red / "reduction.json"
+    col_ids = [f"PC{i + 1}" for i in range(emb.shape[1])]
+    meta = {
+        "name": name,
+        "mark": "Aligned",
+        "aligned": True,
+        "ba.method": ba_method,
+        "k": int(k),
+        "dims": list(dims),
+        "n_conditions": int(n_cond),
+        "condition.by": condition_by,
+        "n_cells": len(cells),
+        "npcs": int(emb.shape[1]),
+        "paths": {"embeddings": str(ep)},
+    }
+    write_dense_h5(emb, ep, row_ids=list(cells), col_ids=col_ids)
+    write_json(meta, mp)
+    update_manifest_reduction(obj, modality, name, ep, mp)
+    return obj
+
+
 def iba(
     x: SodaObject | str | Path,
     *,
     modality: str = "rna",
     k: int = 10,
-    dims: int = 30,
+    dims: int | list[int] = 30,
     ba_method: str = "CPCA",
     condition_by: str = "condition_id",
     refit: bool = False,
+    method: str = "gene.model",
+    top_rank: int = 500,
+    features: list[str] | None = None,
+    scale_data: bool = True,
+    assay_name: str | None = None,
+    chunk_cells: int = 30000,
 ) -> SodaObject:
-    """Batch alignment (CPCA). Same neighbor rule as iCellR ``iba``, no n×n distances.
+    """Batch alignment (CPCA or CCCA). Same neighbor rule as iCellR2 ``iba``.
 
-    CCCA streams expression in R (``iCellR2 iba -soda <path> -ba.method CCCA``).
-    Python implements CPCA: per-condition kNN on PCA scores, mean those scores,
-    then PCA again. Writes ``reductions/iba`` and replaces ``reductions/pca``.
-    The original PCA is copied to ``reductions/pca_pre_iba`` once.
+    CPCA averages neighbor PCs then PCA again. CCCA averages neighbor
+    expression (equal-weight), writes assay ``iba_ccca``, runs PCA into
+    ``aligned_pca``, and restores the original ``pca``.
     """
     from sklearn.decomposition import PCA
-    from sklearn.neighbors import NearestNeighbors
 
-    method = ba_method.upper()
-    if method == "CCCA":
-        raise NotImplementedError(
-            "CCCA is streamed in R. Run: iCellR2 iba -soda <path> -ba.method CCCA"
-        )
-    if method != "CPCA":
+    from .io_h5 import write_csc_hdf5
+
+    ba = ba_method.upper()
+    if ba not in {"CPCA", "CCCA"}:
         raise ValueError("ba_method must be CPCA or CCCA")
 
     obj = as_obj(x)
-    if refit:
-        obj = run_pca(obj, modality=modality, npcs=int(dims))
+    modality = modality.lower()
+    if isinstance(dims, int):
+        dim_list = list(range(1, int(dims) + 1))
+        npcs = int(dims)
+    else:
+        dim_list = [int(d) for d in dims]
+        npcs = max(dim_list) if dim_list else 30
 
     emb_path = obj.root / "reductions" / "pca" / "cell_embeddings.h5"
+    if refit or not emb_path.is_file():
+        obj = run_pca(
+            obj,
+            modality=modality,
+            assay_name=assay_name or "data",
+            npcs=npcs,
+            center=bool(scale_data),
+            scale=bool(scale_data),
+        )
+        emb_path = obj.root / "reductions" / "pca" / "cell_embeddings.h5"
     if not emb_path.is_file():
         raise FileNotFoundError("No PCA embeddings. Run run_pca() or iba(..., refit=True).")
+
     emb, cells, _cols = read_dense_h5(emb_path)
-    nd = min(int(dims), emb.shape[1])
-    emb = np.asarray(emb[:, :nd], dtype=np.float64)
+    use_dims = [d - 1 for d in dim_list if 1 <= d <= emb.shape[1]]
+    if not use_dims:
+        raise ValueError(f"No valid dims (PCA has {emb.shape[1]} columns).")
+    emb = np.asarray(emb[:, use_dims], dtype=np.float64)
+    dims_used = [d + 1 for d in use_dims]
 
     cd = obj.cell_data.copy()
     if "cell_id" not in cd.columns:
@@ -1221,45 +1306,119 @@ def iba(
         raise KeyError(f"{len(missing)} PCA cells missing from cell_data (e.g. {missing[0]})")
     cond = np.array([cmap[c] for c in cells], dtype=object)
     levels = list(dict.fromkeys(cond.tolist()))
-    k = int(k)
-    blocks = []
-    for lev in levels:
-        sel = np.flatnonzero(cond == lev)
-        kk = min(k, int(sel.size))
-        nn = NearestNeighbors(n_neighbors=kk, algorithm="auto")
-        nn.fit(emb[sel])
-        idx = sel[nn.kneighbors(emb, return_distance=False)]
-        if kk < k:
-            pad = np.repeat(idx[:, [kk - 1]], k - kk, axis=1)
-            idx = np.concatenate([idx, pad], axis=1)
-        blocks.append(idx)
-    knn = np.concatenate(blocks, axis=1)
-    acc = emb[knn].mean(axis=1)
+    knn = _iba_knn_by_condition(emb, cond, int(k))
 
-    pca = PCA(n_components=min(acc.shape[1], max(1, acc.shape[0] - 1)), random_state=1)
-    aligned = pca.fit_transform(acc)
-    col_ids = [f"PC{i + 1}" for i in range(aligned.shape[1])]
-    name = "aligned_pca"
-    red = obj.root / "reductions" / name
-    red.mkdir(parents=True, exist_ok=True)
-    ep = red / "cell_embeddings.h5"
-    mp = red / "reduction.json"
-    meta = {
-        "name": name,
-        "mark": "Aligned",
-        "aligned": True,
-        "ba.method": "CPCA",
-        "k": k,
-        "dims": list(range(1, nd + 1)),
-        "n_conditions": len(levels),
-        "condition.by": col,
-        "n_cells": len(cells),
-        "npcs": int(aligned.shape[1]),
-        "paths": {"embeddings": str(ep)},
+    if ba == "CPCA":
+        acc = emb[knn].mean(axis=1)
+        pca = PCA(n_components=min(acc.shape[1], max(1, acc.shape[0] - 1)), random_state=1)
+        # R: prcomp(acc, center=TRUE, scale.=FALSE)
+        aligned = pca.fit_transform(acc)
+        obj = _iba_store_aligned(
+            obj,
+            modality=modality,
+            emb=aligned,
+            cells=list(cells),
+            ba_method="CPCA",
+            k=int(k),
+            dims=dims_used,
+            n_cond=len(levels),
+            condition_by=col,
+        )
+        return reload(obj)
+
+    # ---- CCCA ----
+    mat, feats, assay_cells = load_assay_matrix(
+        obj,
+        modality,
+        assay_name or "data",
+        use_cell_data=True,
+        apply_lazy_norm=True,
+    )
+    idx_map = {c: i for i, c in enumerate(assay_cells)}
+    order = [idx_map.get(c) for c in cells]
+    if any(i is None for i in order):
+        miss = [c for c, i in zip(cells, order) if i is None]
+        raise KeyError(f"{len(miss)} embedding cells missing from assay (e.g. {miss[0]})")
+    mat = mat[:, order].tocsc()
+
+    n_cells = len(cells)
+    nn = knn.shape[1]
+    rows = knn.ravel()
+    cols_w = np.repeat(np.arange(n_cells), nn)
+    data_w = np.full(rows.shape[0], 1.0 / float(nn), dtype=np.float64)
+    W = sp.csc_matrix((data_w, (rows, cols_w)), shape=(n_cells, n_cells))
+    smoothed = (mat @ W).tocsc()
+    smoothed.data = np.round(smoothed.data, 3)
+    keep = np.asarray(smoothed.sum(axis=1)).ravel() != 0
+    if not np.any(keep):
+        raise ValueError("CCCA smoothed assay has no nonzero genes.")
+    if not np.all(keep):
+        smoothed = smoothed[keep, :]
+        feats = [f for f, krow in zip(feats, keep) if krow]
+
+    dest_dir = obj.root / "modalities" / modality / "assays" / "iba_ccca"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "assay_source.h5"
+    write_csc_hdf5(
+        smoothed,
+        dest,
+        feature_ids=list(feats),
+        cell_ids=list(cells),
+        overwrite=True,
+    )
+    man_path = obj.root / "soda.json"
+    man = json.loads(man_path.read_text()) if man_path.is_file() else {}
+    mods = man.setdefault("modalities", {})
+    m = mods.setdefault(modality, {})
+    assays = m.setdefault("assays", {})
+    assays["iba_ccca"] = {
+        "active": False,
+        "aggregation": "single",
+        "path": str(dest.resolve()),
+        "method": "iba_ccca",
+        "k": int(k),
+        "ba.method": "CCCA",
     }
-    write_dense_h5(aligned, ep, row_ids=list(cells), col_ids=col_ids)
-    write_json(meta, mp)
-    update_manifest_reduction(obj, modality, name, ep, mp)
+    write_json(man, man_path)
+    obj = reload(obj)
+
+    # Snapshot pca → pca_pre_ccca
+    pca_dir = obj.root / "reductions" / "pca"
+    pca_bak = obj.root / "reductions" / "pca_pre_ccca"
+    if pca_dir.is_dir():
+        if pca_bak.exists():
+            shutil.rmtree(pca_bak)
+        shutil.copytree(pca_dir, pca_bak)
+
+    # PCA on smoothed assay (center+scale per scale_data)
+    obj = run_pca(
+        obj,
+        modality=modality,
+        assay_name="iba_ccca",
+        npcs=npcs,
+        center=bool(scale_data),
+        scale=bool(scale_data),
+    )
+    new_emb_path = obj.root / "reductions" / "pca" / "cell_embeddings.h5"
+    new_emb, new_cells, _ = read_dense_h5(new_emb_path)
+    obj = _iba_store_aligned(
+        obj,
+        modality=modality,
+        emb=np.asarray(new_emb, dtype=np.float64),
+        cells=list(new_cells),
+        ba_method="CCCA",
+        k=int(k),
+        dims=dims_used,
+        n_cond=len(levels),
+        condition_by=col,
+    )
+
+    # Restore original pca
+    if pca_bak.is_dir():
+        if pca_dir.exists():
+            shutil.rmtree(pca_dir)
+        shutil.copytree(pca_bak, pca_dir)
+
     return reload(obj)
 
 
@@ -1343,6 +1502,31 @@ def _knetl_neighbors_full(
     )
 
 
+def _knetl_drop_self(
+    idxs: np.ndarray, dists: np.ndarray, k_edge: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Drop self-neighbor column (vectorized when rank-0 is self)."""
+    n, kk = idxs.shape
+    k_edge = int(k_edge)
+    if kk >= k_edge + 1:
+        self_first = int(np.sum(idxs[:, 0] == np.arange(n)))
+        if self_first >= max(1, int(0.9 * n)):
+            return idxs[:, 1 : k_edge + 1].astype(np.int64), dists[:, 1 : k_edge + 1]
+    out_i = np.empty((n, k_edge), dtype=np.int64)
+    out_d = np.empty((n, k_edge), dtype=np.float64)
+    for r in range(n):
+        hit = idxs[r]
+        dhit = dists[r]
+        self = np.where((hit == r) | (dhit <= 0))[0]
+        if self.size:
+            keep = [j for j in range(hit.size) if j != int(self[0])][:k_edge]
+        else:
+            keep = list(range(k_edge))
+        out_i[r] = hit[keep]
+        out_d[r] = dhit[keep]
+    return out_i, out_d
+
+
 def _knetl_neighbors_fnn(
     X: np.ndarray,
     zoom: int,
@@ -1350,11 +1534,15 @@ def _knetl_neighbors_fnn(
     joint: bool = False,
     conditions: np.ndarray | None = None,
     chunk_size: int = 25_000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Chunked kNN via sklearn (no n×n distance matrix; iCellR2 FNN parity).
+    n_threads: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked exact kNN via sklearn (no n×n distance matrix; iCellR2 FNN parity).
 
     Neighbor indices match classic Euclidean ``order`` (ties aside). Edge
     weights are true distances (not the classic linear-index quirk).
+    ``n_threads`` maps to sklearn ``NearestNeighbors(n_jobs=...)`` — same
+    exact algorithm, parallel query workers only.
+    Returns ``(from, to, weight, idx, dist)``.
     """
     from sklearn.neighbors import NearestNeighbors
 
@@ -1363,32 +1551,28 @@ def _knetl_neighbors_fnn(
     zoom = int(zoom)
     chunk_size = max(1, int(chunk_size))
     k_edge = int(zoom) - 1
+    n_jobs = max(1, int(n_threads))
 
     if not joint:
         nn = NearestNeighbors(
-            n_neighbors=int(zoom), metric="euclidean", algorithm="auto"
+            n_neighbors=int(zoom),
+            metric="euclidean",
+            algorithm="auto",
+            n_jobs=n_jobs,
         )
         nn.fit(X)
-        idx = np.empty((n, k_edge), dtype=np.int64)
-        distm = np.empty((n, k_edge), dtype=np.float64)
+        idx_raw = np.empty((n, int(zoom)), dtype=np.int64)
+        dist_raw = np.empty((n, int(zoom)), dtype=np.float64)
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
             dists, idxs = nn.kneighbors(X[start:end], return_distance=True)
-            # Drop self (usually rank-0); keep zoom-1 neighbors
-            for r, global_i in enumerate(range(start, end)):
-                hit = idxs[r]
-                dhit = dists[r]
-                self = np.where((hit == global_i) | (dhit <= 0))[0]
-                if self.size:
-                    keep = [j for j in range(hit.size) if j != int(self[0])][:k_edge]
-                else:
-                    keep = list(range(k_edge))
-                idx[global_i] = hit[keep]
-                distm[global_i] = dhit[keep]
+            idx_raw[start:end] = idxs
+            dist_raw[start:end] = dists
+        idx, distm = _knetl_drop_self(idx_raw, dist_raw, k_edge)
         frm = np.repeat(np.arange(n, dtype=np.int64), k_edge)
         to = idx.reshape(-1)
         weight = distm.reshape(-1)
-        return frm, to, weight
+        return frm, to, weight, idx, distm
 
     if conditions is None or len(conditions) != n:
         raise ValueError("'joint=True' requires a condition label per cell.")
@@ -1404,7 +1588,10 @@ def _knetl_neighbors_fnn(
             continue
         k_lev = int(min(zoom, loc.size))
         nn = NearestNeighbors(
-            n_neighbors=k_lev, metric="euclidean", algorithm="auto"
+            n_neighbors=k_lev,
+            metric="euclidean",
+            algorithm="auto",
+            n_jobs=n_jobs,
         )
         nn.fit(X[loc])
         take_all = np.empty((n, k_lev), dtype=np.int64)
@@ -1417,10 +1604,14 @@ def _knetl_neighbors_fnn(
         frm_parts.append(np.repeat(np.arange(n, dtype=np.int64), k_lev))
         to_parts.append(take_all.reshape(-1))
         w_parts.append(dist_all.reshape(-1))
+    empty_i = np.zeros((0, 0), dtype=np.int64)
+    empty_d = np.zeros((0, 0), dtype=np.float64)
     return (
         np.concatenate(frm_parts) if frm_parts else np.zeros(0, dtype=np.int64),
         np.concatenate(to_parts) if to_parts else np.zeros(0, dtype=np.int64),
         np.concatenate(w_parts) if w_parts else np.zeros(0, dtype=np.float64),
+        empty_i,
+        empty_d,
     )
 
 
@@ -1432,12 +1623,12 @@ def _knetl_neighbors(
     conditions: np.ndarray | None = None,
     neighbor_method: str = "auto",
     max_cells_full_dist: int = 5000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
-    """KNetL neighbor edges: classic full dist on small n, FNN otherwise.
+    n_threads: int = 4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, np.ndarray | None, np.ndarray | None]:
+    """KNetL neighbor edges: classic full dist or chunked exact FNN (no ANN).
 
-    ``neighbor_method``: ``auto`` | ``full`` | ``fnn``. Full n×n is OOM on
-    large data; FNN matches iCellR2 (max.cells.full.dist default 5000).
-    Returns ``(from, to, weight, method_used)``.
+    ``neighbor_method``: ``auto`` | ``full`` | ``fnn``.
+    Returns ``(from, to, weight, method_used, idx_or_None, dist_or_None)``.
     """
     X = np.asarray(X, dtype=np.float64)
     n = X.shape[0]
@@ -1454,6 +1645,11 @@ def _knetl_neighbors(
         method = "full_dist"
     elif method == "fnn":
         method = "fnn_chunked"
+    elif method in ("ann", "hnsw", "pynndescent"):
+        raise ValueError(
+            "ANN/HNSW neighbor backends were removed; classic KNetL uses exact "
+            "kNN only (neighbor_method='auto'|'full'|'fnn')."
+        )
     else:
         raise ValueError("neighbor_method must be auto, full, or fnn.")
 
@@ -1461,11 +1657,15 @@ def _knetl_neighbors(
         frm, to, weight = _knetl_neighbors_full(
             X, zoom, joint=joint, conditions=conditions
         )
-    else:
-        frm, to, weight = _knetl_neighbors_fnn(
-            X, zoom, joint=joint, conditions=conditions
-        )
-    return frm, to, weight, method
+        return frm, to, weight, method, None, None
+    frm, to, weight, idx, distm = _knetl_neighbors_fnn(
+        X,
+        zoom,
+        joint=joint,
+        conditions=conditions,
+        n_threads=int(n_threads),
+    )
+    return frm, to, weight, method, idx if idx.size else None, distm if distm.size else None
 
 
 def _knetl_igraph_layout(frm, to, weight, cell_ids, *, dim: int = 2, seed: int = 1):
@@ -1486,12 +1686,11 @@ def _knetl_igraph_layout(frm, to, weight, cell_ids, *, dim: int = 2, seed: int =
         & (to < n)
         & np.isfinite(weight)
     )
-    edges = list(zip(frm[ok].tolist(), to[ok].tolist()))
+    # Integer edge list (no Python zip of 10^8 tuples when possible).
+    edges = np.column_stack((frm[ok], to[ok])).tolist()
     g = ig.Graph(n=n, edges=edges, directed=False)
     g.es["weight"] = weight[ok].tolist()
     g.vs["name"] = list(cell_ids)
-    # Drop non-positive weights like igraph may ignore in R smoke
-    # (layout still runs on topology).
     rng_seed = int(seed)
     try:
         ig.set_random_number_generator(np.random.default_rng(rng_seed))
@@ -1549,19 +1748,26 @@ def run_knetl(
     n_components: int = 2,
     n_threads: int = 4,
     seed: int = 1,
-    max_graph_edges: int = 2_000_000,
+    max_graph_edges: float | int | None = None,
     neighbor_method: str = "auto",
     max_cells_full_dist: int = 5000,
 ) -> SodaObject:
-    """KNetL map matching iCellR2 / classic: kNN → igraph layout → optional UMAP unpack.
+    """KNetL map matching classic iCellR / iCellR2: exact kNN → igraph layout → unpack.
 
-    Neighbor search uses classic full ``dist`` only when ``n_cells`` is below
-    ``max_cells_full_dist`` (default 5000; or ``neighbor_method='full'``).
-    Larger data uses sklearn FNN (no n×n matrix), matching iCellR2 chunked FNN.
+    Always uses classic math: exact neighbors (full dist or chunked FNN),
+    ``layout_auto`` (≈ ``layout_nicely``), then optional UMAP/PCA unpack of the
+    scaled layout. ``zoom`` is honored as-is (``zoom=400`` → k≈399). There is
+    no auto-cap and no HNSW/ANN substitute.
 
-    ``n_threads`` maps to umap-learn ``n_jobs`` on UMAP unpack (default 4).
+    At atlas scale (~1e6 cells, zoom=400) ``layout_auto`` on ~n·(zoom−1) edges
+    remains day-scale — inherent to classic math.
+
+    ``n_threads``: exact FNN ``n_jobs`` + umap-learn unpack ``n_jobs`` (default 4).
+    ``max_graph_edges``: default unlimited (``None``); classic has no refuse.
     Writes ``reductions/knetl`` or ``reductions/aligned_knetl`` when source is aligned.
     """
+    import warnings
+
     obj = as_obj(x)
     clock = ToolClock.start(obj, "run_knetl")
     family = "umap" if str(data_type).lower() == "umap" else "pca"
@@ -1577,9 +1783,21 @@ def run_knetl(
     X = np.asarray(emb[:, cols], dtype=np.float64)
     n_cells = X.shape[0]
     clock.n_cells = n_cells
-    zoom = int(zoom)
+    zoom_requested = int(zoom)
+    zoom = zoom_requested
     if zoom >= n_cells:
         raise ValueError(f"'zoom' ({zoom}) must be < number of cells ({n_cells}).")
+
+    pipeline = "classic_layout_then_redux"
+    est_edges = float(n_cells) * float(zoom - 1)
+    if est_edges > 2e6:
+        warnings.warn(
+            f"classic KNetL will build ~{est_edges:.3g} edges "
+            f"(n={n_cells}, zoom={zoom}); exact kNN + layout_auto is typically "
+            "multi-hour to day-scale at atlas size. ANN/HNSW is not used.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     conditions = None
     if joint:
@@ -1593,33 +1811,29 @@ def run_knetl(
         cmap = dict(zip(cd["cell_id"], cd[col].astype(str)))
         conditions = np.array([cmap[c] for c in cells], dtype=object)
 
-    frm, to, weight, nn_used = _knetl_neighbors(
+    frm, to, weight, nn_used, idx, distm = _knetl_neighbors(
         X,
         zoom,
         joint=bool(joint),
         conditions=conditions,
         neighbor_method=neighbor_method,
         max_cells_full_dist=int(max_cells_full_dist),
+        n_threads=int(n_threads),
     )
-    if frm.size > int(max_graph_edges):
-        raise ValueError(
-            f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
-            "Lower zoom or raise max_graph_edges."
-        )
 
-    if nn_used == "fnn_chunked":
+    if nn_used == "fnn_chunked" and idx is not None and distm is not None:
         try:
             gdir = obj.root / "graphs" / "knetl"
             gdir.mkdir(parents=True, exist_ok=True)
             k = int(zoom) - 1
             write_dense_h5(
-                to.reshape(n_cells, k).astype(np.float64),
+                idx.astype(np.float64),
                 gdir / "knn_index.h5",
                 row_ids=list(cells),
                 col_ids=[f"nn{i}" for i in range(1, k + 1)],
             )
             write_dense_h5(
-                weight.reshape(n_cells, k),
+                distm,
                 gdir / "knn_dist.h5",
                 row_ids=list(cells),
                 col_ids=[f"nn{i}" for i in range(1, k + 1)],
@@ -1636,6 +1850,20 @@ def run_knetl(
             )
         except Exception:
             pass
+
+    if max_graph_edges is not None and np.isfinite(float(max_graph_edges)):
+        if frm.size > int(max_graph_edges):
+            raise ValueError(
+                f"KNetL graph has {frm.size} edges (cap {max_graph_edges}). "
+                "Lower zoom or raise max_graph_edges (default unlimited)."
+            )
+    if frm.size > 2_000_000:
+        warnings.warn(
+            f"KNetL graph has {frm.size} edges; classic layout_auto at this "
+            "size is typically day-scale.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     lay2, _g = _knetl_igraph_layout(frm, to, weight, cells, dim=2, seed=seed)
     # Classic scales the igraph layout before optional UMAP/PCA unpack.
@@ -1676,12 +1904,13 @@ def run_knetl(
             "source": src_name,
             "based_on": src_name,
             "zoom": int(zoom),
+            "zoom_requested": int(zoom_requested),
             "k": int(zoom) - 1,
             "dims": [c + 1 for c in cols],
             "joint": bool(joint),
             "n_cells": len(cells),
             "n_components": int(lay.shape[1]),
-            "pipeline": "classic_layout_then_redux",
+            "pipeline": pipeline,
             "neighbor_method": nn_used,
             "do_redux": bool(do_redux),
             "dim_redux": str(dim_redux),
@@ -1691,14 +1920,17 @@ def run_knetl(
     )
     update_manifest_reduction(obj, modality, out_name, ep, mp)
     clock.finish(
-        msg=f"{out_name} zoom={zoom} nn={nn_used}",
+        msg=f"{out_name} zoom={zoom} nn={nn_used} pipeline={pipeline}",
         arguments={
             "zoom": zoom,
+            "zoom_requested": zoom_requested,
             "source": src_name,
             "dims": [c + 1 for c in cols],
             "joint": bool(joint),
             "do_redux": bool(do_redux),
             "neighbor_method": nn_used,
+            "pipeline": pipeline,
+            "n_threads": int(n_threads),
         },
         outputs={"reduction": str(red)},
     )

@@ -136,11 +136,13 @@ Command:
 
   QC / normalize / features
          qc.stats          QC metrics into SODA cell metadata
+         run.doublets      artificial-pair doublet scores (i.doublets alias)
+         doublets.plot     2x2 doublet diagnostics
          stats.plot        QC stats plots (png/html)
-         cell.filter       filter cells by mito / genes / UMIs
+         cell.filter       filter cells by mito / genes / UMIs / doublets
          down.sample       downsample cells by group
          hto.anno          annotate hashtag oligos (HTO)
-         hto.demux         filter + split HTO singlets (use iCellR2)
+         hto.demux         filter + split HTO singlets
          norm.data         normalize assay
          gene.stats        gene-level stats
          make.gene.model   feature / HVG model (+ optional plot)
@@ -417,6 +419,115 @@ def _cmd_stats_plot(args: list[str]) -> int:
     return 0
 
 
+def _cmd_run_doublets(args: list[str]) -> int:
+    opts = _parse(
+        args,
+        {
+            "modality": "rna",
+            "assay.name": "counts",
+            "expected.doublet.rate": 0.05,
+            "sim.doublet.ratio": 1,
+            "n.neighbors": 30,
+            "npcs": 30,
+            "n.features": 2000,
+            "method": "auto",
+            "pairing": "random",
+            "scale.factor": 10000,
+            "sketch": False,
+            "sketch.cells": 50000,
+            "seed": 1,
+            "chunk.size": 200000,
+            "knn.chunk": 50000,
+            "update.object": True,
+        },
+    )
+    if _want_help(opts):
+        print(
+            "Usage:   icellpy run.doublets -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -expected.doublet.rate F  default 0.05\n"
+            "  -sim.doublet.ratio F      default 1\n"
+            "  -n.neighbors INT          default 30\n"
+            "  -npcs INT                 default 30\n"
+            "  -n.features INT           default 2000\n"
+            "  -method STR               auto|gene.model|base.mean.rank|features\n"
+            "  -pairing STR              random|abundance\n"
+            "  -scale.factor F           default 10000\n"
+            "  -sketch BOOL              default FALSE (HVG ranking only)\n"
+            "  -sketch.cells INT         default 50000\n"
+            "  -seed INT                 default 1\n"
+            "Alias: i.doublets\n"
+        )
+        return 0
+    from .doublets import run_doublets
+
+    sketch_cells = _flag1(opts, "sketch.cells", 50000)
+    if str(sketch_cells).strip().lower() in {"null", "none", "inf", "all"}:
+        sketch_cells = None
+    else:
+        sketch_cells = _as_int(sketch_cells, 50000)
+    print(
+        run_doublets(
+            _require_soda(opts),
+            modality=_flag1(opts, "modality", "rna"),
+            assay_name=_flag1(opts, "assay.name", "counts"),
+            expected_doublet_rate=_as_float(_flag1(opts, "expected.doublet.rate", 0.05), 0.05),
+            sim_doublet_ratio=_as_float(_flag1(opts, "sim.doublet.ratio", 1), 1.0),
+            n_neighbors=_as_int(_flag1(opts, "n.neighbors", 30), 30),
+            npcs=_as_int(_flag1(opts, "npcs", 30), 30),
+            n_features=_as_int(_flag1(opts, "n.features", 2000), 2000),
+            method=_flag1(opts, "method", "auto"),
+            pairing=_flag1(opts, "pairing", "random"),
+            scale_factor=_as_float(_flag1(opts, "scale.factor", 10000), 1e4),
+            sketch=_as_bool(_flag(opts, "sketch"), False),
+            sketch_cells=sketch_cells,
+            chunk_size=_as_int(_flag1(opts, "chunk.size", 200000), 200000),
+            knn_chunk=_as_int(_flag1(opts, "knn.chunk", 50000), 50000),
+            seed=_as_int(_flag1(opts, "seed", 1), 1),
+            update_object=_as_bool(_flag(opts, "update.object"), True),
+        )
+    )
+    return 0
+
+
+def _cmd_doublets_plot(args: list[str]) -> int:
+    opts = _parse(
+        args,
+        {
+            "out.name": "doublets_plot",
+            "format": "png",
+            "group.by": "condition_id",
+            "width": 12,
+            "height": 10,
+            "dpi": 300,
+        },
+    )
+    if _want_help(opts):
+        print(
+            "Usage:   icellpy doublets.plot -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -out.name STEM      default doublets_plot\n"
+            "  -format STR         png|pdf|svg|html (default png)\n"
+            "  -group.by STR       default condition_id\n"
+        )
+        return 0
+    from .plots import doublets_plot
+
+    fmt = _flag1(opts, "format", "png")
+    formats = [x.strip() for x in str(fmt).split(",") if x.strip()]
+    out = doublets_plot(
+        _require_soda(opts),
+        out_name=_flag1(opts, "out.name", "doublets_plot"),
+        format=formats if len(formats) > 1 else formats[0],
+        group_by=_flag1(opts, "group.by", "condition_id"),
+        width=_as_float(_flag1(opts, "width", 12), 12.0),
+        height=_as_float(_flag1(opts, "height", 10), 10.0),
+        dpi=_as_int(_flag1(opts, "dpi", 300), 300),
+    )
+    print(out)
+    return 0
+
+
 def _cmd_cell_filter(args: list[str]) -> int:
     opts = _parse(args, {"max.mito": 0.1, "min.genes": 200, "min.umis": 500})
     if _want_help(opts):
@@ -426,16 +537,25 @@ def _cmd_cell_filter(args: list[str]) -> int:
             "  -max.mito FLOAT     default 0.1\n"
             "  -min.genes INT      default 200\n"
             "  -min.umis INT       default 500\n"
+            "  -max.doublet.score N   optional upper bound on doublet.score\n"
+            "  -remove.called.doublets BOOL  drop called doublets (default FALSE)\n"
         )
         return 0
     from .qc import cell_filter
 
+    max_dbl = _flag1(opts, "max.doublet.score", None)
+    if max_dbl is not None and str(max_dbl).strip().lower() in {"null", "none", ""}:
+        max_dbl = None
+    elif max_dbl is not None:
+        max_dbl = _as_float(max_dbl, None)
     print(
         cell_filter(
             _require_soda(opts),
             max_mito=_as_float(_flag1(opts, "max.mito", 0.1), 0.1),
             min_genes=_as_int(_flag1(opts, "min.genes", 200), 200),
             min_umis=_as_int(_flag1(opts, "min.umis", 500), 500),
+            max_doublet_score=max_dbl,
+            remove_called_doublets=_as_bool(_flag(opts, "remove.called.doublets"), False),
         )
     )
     return 0
@@ -581,7 +701,9 @@ def _cmd_run_knetl(args: list[str]) -> int:
             "  -joint              per-condition neighbors (incl. self)\n"
             "  -do.redux BOOL      UMAP/PCA unpack of igraph layout (default TRUE)\n"
             "  -dim.redux STR      umap|pca (default umap)\n"
-            "Notes:   Classic layout→UMAP path (matches iCellR2 2.0.5).\n"
+            "Notes:   Classic exact kNN → layout_auto → UMAP unpack\n"
+            "         (matches iCellR2 classic; zoom=400 → k≈399).\n"
+            "         No HNSW/ANN substitute. Atlas-scale may be day-scale.\n"
             "         use=auto prefers aligned_pca. Writes reductions/knetl\n"
             "         or reductions/aligned_knetl.\n"
         )
@@ -646,6 +768,9 @@ def _cmd_iba(args: list[str]) -> int:
             "dims": "1:30",
             "ba.method": "CPCA",
             "condition.by": "condition_id",
+            "chunk.cells": 30000,
+            "method": "gene.model",
+            "top.rank": 500,
         },
     )
     if _want_help(opts):
@@ -657,27 +782,29 @@ def _cmd_iba(args: list[str]) -> int:
             "  -ba.method STR      CPCA|CCCA (default CPCA)\n"
             "  -condition.by STR   default condition_id\n"
             "  -refit              recompute PCA first\n"
-            "Notes:   CPCA averages neighbor PCs. CCCA streams neighbor-mean\n"
-            "         expression in R (iCellR2 iba -ba.method CCCA); Python\n"
-            "         implements CPCA and writes reductions/aligned_pca.\n"
+            "  -chunk.cells INT    CCCA gather size (default 30000)\n"
+            "Notes:   CPCA averages neighbor PCs. CCCA averages neighbor\n"
+            "         expression → assay iba_ccca → aligned_pca.\n"
         )
         return 0
     from .dimred import iba
 
     dims_raw = _flag1(opts, "dims", "1:30")
     if isinstance(dims_raw, str) and ":" in dims_raw:
-        dims_list = _parse_dims(dims_raw, list(range(1, 31)))
-        dims_n = max(int(d) for d in dims_list) if dims_list else 30
+        dims_arg: int | list[int] = _parse_dims(dims_raw, list(range(1, 31)))
     else:
-        dims_n = _as_int(dims_raw, 30)
+        dims_arg = _as_int(dims_raw, 30)
     print(
         iba(
             _require_soda(opts),
             k=_as_int(_flag1(opts, "k", 10), 10),
-            dims=dims_n,
+            dims=dims_arg,
             ba_method=_flag1(opts, "ba.method", _flag1(opts, "ba_method", "CPCA")),
             condition_by=_flag1(opts, "condition.by", "condition_id"),
             refit=_as_bool(_flag(opts, "refit"), False),
+            method=_flag1(opts, "method", "gene.model"),
+            top_rank=_as_int(_flag1(opts, "top.rank", 500), 500),
+            chunk_cells=_as_int(_flag1(opts, "chunk.cells", 30000), 30000),
         )
     )
     return 0
@@ -919,28 +1046,113 @@ def _cmd_down_sample(args: list[str]) -> int:
 
 
 def _cmd_hto_anno(args: list[str]) -> int:
-    opts = _parse(args)
+    opts = _parse(
+        args,
+        {
+            "modality": "rna",
+            "hto.pattern": "^CMO|CMO|TotalSeq|Hashtag|hashtag|HTO",
+            "feature.type": "Antibody Capture,Multiplexing Capture",
+            "cov.thr": 10,
+            "assignment.thr": 80,
+            "out.name": "hto_anno",
+            "plot": False,
+            "plot.format": "png",
+        },
+    )
     if _want_help(opts):
-        print("Usage:   icellpy hto.anno -soda PATH [options]\n")
+        print(
+            "Usage:   icellpy hto.anno -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -hto.pattern STR        default CMO|TotalSeq|Hashtag|HTO\n"
+            "  -feature.type STR       comma list or NULL/none (pattern only)\n"
+            "  -cov.thr F              default 10\n"
+            "  -assignment.thr F       default 80 (>= → good.assignment)\n"
+            "  -out.name STEM          default hto_anno\n"
+            "  -plot BOOL              default FALSE\n"
+        )
         return 0
-    from . import hto_anno
+    from .hto import hto_anno
 
-    print(hto_anno(_require_soda(opts)))
+    ft_raw = _flag1(opts, "feature.type", "Antibody Capture,Multiplexing Capture")
+    if str(ft_raw).strip().lower() in {"null", "none", ""}:
+        feature_type = None
+    else:
+        feature_type = [x.strip() for x in str(ft_raw).split(",") if x.strip()]
+    feats_raw = _flag1(opts, "hto.features", None)
+    hto_features = (
+        [x.strip() for x in str(feats_raw).split(",") if x.strip()] if feats_raw else None
+    )
+    print(
+        hto_anno(
+            _require_soda(opts),
+            modality=_flag1(opts, "modality", "rna"),
+            assay_name=_flag1(opts, "assay.name", None),
+            hto_features=hto_features,
+            hto_pattern=_flag1(opts, "hto.pattern", "^CMO|CMO|TotalSeq|Hashtag|hashtag|HTO"),
+            feature_type=feature_type,
+            cov_thr=_as_float(_flag1(opts, "cov.thr", 10), 10.0),
+            assignment_thr=_as_float(_flag1(opts, "assignment.thr", 80), 80.0),
+            out_name=_flag1(opts, "out.name", "hto_anno"),
+            plot=_as_bool(_flag(opts, "plot"), False),
+            plot_format=_flag1(opts, "plot.format", "png"),
+        )
+    )
     return 0
 
 
 def _cmd_hto_demux(args: list[str]) -> int:
-    opts = _parse(args)
+    opts = _parse(
+        args,
+        {
+            "min.percent": 70,
+            "out.format": "10x_dir",
+            "prefix": "RNAs",
+            "subset.cells": False,
+            "write": True,
+            "out.name": "hto_demux",
+        },
+    )
     if _want_help(opts):
         print(
             "Usage:   icellpy hto.demux -soda PATH [options]\n\n"
-            "Notes:   Not implemented in iCellPy yet.\n"
-            "         Use: iCellR2 hto.demux -soda PATH …\n"
+            "Options:\n"
+            "  -min.percent F          keep percent.match > F (default 70)\n"
+            "  -min.coverage F         optional coverage > F\n"
+            "  -keep.good.only BOOL    default FALSE\n"
+            "  -drop.low.cov BOOL      default FALSE\n"
+            "  -subset.cells BOOL      default FALSE\n"
+            "  -out.format STR         10x_dir|tenx_h5 (default 10x_dir)\n"
+            "  -out.dir PATH           default <soda>/hto_split\n"
+            "  -prefix STR             default RNAs\n"
         )
         return 0
-    from .extra import hto_demux
+    from .hto import hto_demux
 
-    print(hto_demux(_require_soda(opts)))
+    min_cov = _flag1(opts, "min.coverage", None)
+    if min_cov is not None and str(min_cov).strip().lower() in {"null", "none", ""}:
+        min_cov = None
+    elif min_cov is not None:
+        min_cov = _as_float(min_cov, None)
+    assigns = _flag1(opts, "assignments", None)
+    assignments = (
+        [x.strip() for x in str(assigns).split(",") if x.strip()] if assigns else None
+    )
+    print(
+        hto_demux(
+            _require_soda(opts),
+            min_percent=_as_float(_flag1(opts, "min.percent", 70), 70.0),
+            min_coverage=min_cov,
+            keep_good_only=_as_bool(_flag(opts, "keep.good.only"), False),
+            drop_low_cov=_as_bool(_flag(opts, "drop.low.cov"), False),
+            assignments=assignments,
+            subset_cells=_as_bool(_flag(opts, "subset.cells"), False),
+            write=_as_bool(_flag(opts, "write"), True),
+            out_dir=_flag1(opts, "out.dir", None),
+            out_format=_flag1(opts, "out.format", "10x_dir"),
+            prefix=_flag1(opts, "prefix", "RNAs"),
+            out_name=_flag1(opts, "out.name", "hto_demux"),
+        )
+    )
     return 0
 
 
@@ -1010,9 +1222,10 @@ def _cmd_gene_plot(args: list[str]) -> int:
         print(
             "Usage:   icellpy gene.plot -soda PATH -gene G1,G2 [options]\n\n"
             "Options:\n"
-            "  -gene STR           comma-separated genes\n"
-            "  -plot.type STR      scatter|violin|boxplot|barplot\n"
-            "  -reduction STR      default umap\n"
+            "  -gene STR           genes and/or meta:COL (comma-separated)\n"
+            "  -plot.type STR      scatter|violin|boxplot|barplot|umap|knetl|…\n"
+            "  -reduction STR      umap|pca|knetl|aligned_umap|aligned_knetl|…\n"
+            "                      (default umap; ignored if plot.type is an embedding)\n"
             "  -out PATH\n"
         )
         return 0
@@ -1022,11 +1235,12 @@ def _cmd_gene_plot(args: list[str]) -> int:
     genes = [g.strip() for g in genes if g.strip()]
     if not genes:
         raise SystemExit("need -gene")
+    red = _flag1(opts, "reduction", None)
     print(
         gene_plot(
             _require_soda(opts),
             genes=genes,
-            reduction=_flag1(opts, "reduction", "umap"),
+            reduction=red,
             plot_type=_flag1(opts, "plot.type", "scatter"),
             out_file=_flag1(opts, "out", "gene_plot.png"),
         )
@@ -1543,6 +1757,12 @@ _HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "make-obj": _cmd_make_obj,
     "qc.stats": _cmd_qc_stats,
     "qc-stats": _cmd_qc_stats,
+    "run.doublets": _cmd_run_doublets,
+    "run-doublets": _cmd_run_doublets,
+    "i.doublets": _cmd_run_doublets,
+    "i-doublets": _cmd_run_doublets,
+    "doublets.plot": _cmd_doublets_plot,
+    "doublets-plot": _cmd_doublets_plot,
     "stats.plot": _cmd_stats_plot,
     "stats-plot": _cmd_stats_plot,
     "cell.filter": _cmd_cell_filter,

@@ -21,6 +21,7 @@ from .spatial import (
     spatial_plot,
     spatial_transcripts,
 )
+from .doublets import i_doublets, run_doublets
 from .extra import (
     Rphenograph,
     add_adt,
@@ -47,6 +48,7 @@ from .plots import (
     cluster_plot,
     clust_cond_info,
     clust_stats_plot,
+    doublets_plot,
     gene_plot,
     gg_cor,
     heatmap_gg_plot,
@@ -60,7 +62,7 @@ from .qc import cell_filter, down_sample, qc_stats
 from .soda import SodaObject, open_soda
 from .soda_utils import install_cli, refresh_soda, validate_soda
 
-__version__ = "0.2.4"
+__version__ = "0.3.1"
 
 __all__ = [
     # core
@@ -77,6 +79,9 @@ __all__ = [
     "qc_stats",
     "cell_filter",
     "down_sample",
+    "run_doublets",
+    "i_doublets",
+    "doublets_plot",
     # features
     "gene_stats",
     "make_gene_model",

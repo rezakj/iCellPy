@@ -312,11 +312,159 @@ def gate_to_clust(
     return reload(obj)
 
 
-def clust_ord(x: SodaObject | str | Path, *, new_order: list[int]) -> SodaObject:
+def _clust_ord_resolve_genes(
+    obj: SodaObject,
+    modality: str,
+    gene_model: bool | list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    if isinstance(gene_model, (list, tuple)):
+        features = list(dict.fromkeys(str(g) for g in gene_model if str(g).strip()))
+        if len(features) < 2:
+            raise ValueError("'gene_model' character vector needs at least 2 feature ids.")
+        return features
+    if gene_model is False or gene_model is None:
+        raise ValueError(
+            "'gene_model = False' is not supported; pass True or a character "
+            "vector of HVGs. Run make_gene_model() first."
+        )
+    if gene_model is not True:
+        raise ValueError(
+            "'gene_model' must be True (use object gene.model) or a character "
+            "vector of feature ids."
+        )
+    from .features import load_gene_model
+
+    features = load_gene_model(obj, modality)
+    features = list(dict.fromkeys(str(g) for g in features if str(g).strip()))
+    if len(features) < 2:
+        raise ValueError(
+            "No gene.model found. Run make_gene_model() or pass gene_model = [...]."
+        )
+    return features
+
+
+def clust_ord(
+    x: SodaObject | str | Path,
+    *,
+    gene_model: bool | list[str] | tuple[str, ...] = True,
+    dist_method: str = "euclidean",
+    clust_method: str = "complete",
+    how_to_order: str = "distance",
+    modality: str = "rna",
+    assay_name: str | None = None,
+    new_order: list[int] | None = None,
+    verbose: bool = True,
+) -> SodaObject:
+    """Reorder ``cluster_id`` by gene.model HVG averages (iCellR2 ``clust.ord``).
+
+    Pass ``new_order`` for a manual remapping (legacy). Otherwise defaults to
+    hierarchical clustering of per-cluster means on gene.model features.
+    """
+    from scipy.cluster.hierarchy import leaves_list, linkage
+
+    from .object_utils import load_assay_matrix
+
     obj = as_obj(x)
     cd = obj.cell_data.copy()
-    mapping = {old: i for i, old in enumerate(new_order)}
-    cd["cluster_id"] = cd["cluster_id"].map(lambda v: mapping.get(int(v), int(v)))
+    if "cluster_id" not in cd.columns:
+        raise ValueError("No 'cluster_id' in cell_data. Run run_clustering() first.")
+    if "cell_id" not in cd.columns:
+        cd["cell_id"] = cd.index.astype(str)
+
+    # Legacy manual path
+    if new_order is not None:
+        mapping = {old: i for i, old in enumerate(new_order)}
+        # R remaps to 1..K; Python historically used 0..K-1 via enumerate.
+        # Match R: new labels 1..K along BestOrd.
+        mapping = {int(old): i + 1 for i, old in enumerate(new_order)}
+        cd["cluster_id"] = cd["cluster_id"].map(lambda v: mapping.get(int(v), int(v)))
+        obj.cell_data = cd
+        persist_cell_data(obj)
+        return reload(obj)
+
+    how = str(how_to_order).lower()
+    if how not in ("distance", "random"):
+        raise ValueError("how_to_order must be 'distance' or 'random'.")
+
+    old = pd.to_numeric(cd["cluster_id"], errors="coerce")
+    if old.isna().any():
+        raise ValueError("'cluster_id' contains NA.")
+    old_i = old.astype(int).to_numpy()
+    uniq = sorted(set(old_i.tolist()))
+
+    if how == "random":
+        rng = np.random.default_rng(1)
+        best_ord = list(rng.permutation(uniq))
+    else:
+        features = _clust_ord_resolve_genes(obj, modality, gene_model)
+        assay = assay_name
+        if assay is None:
+            mod = obj.modalities.get(modality) or {}
+            assay = mod.get("active_assay") or "data"
+        try:
+            mat, feats, cells = load_assay_matrix(obj, modality, assay, use_cell_data=True)
+        except ValueError:
+            # Fall back to counts when filtered/lazy data ids do not align
+            mat, feats, cells = load_assay_matrix(obj, modality, "counts", use_cell_data=True)
+        fmap = {f: i for i, f in enumerate(feats)}
+        rows = [fmap[f] for f in features if f in fmap]
+        if len(rows) < 2:
+            raise ValueError("Fewer than 2 gene.model features found in the assay.")
+        sub = mat[rows, :]
+        cd_idx = cd.set_index("cell_id", drop=False)
+        keep_c = [i for i, c in enumerate(cells) if c in cd_idx.index]
+        sub = sub[:, keep_c]
+        cells = [cells[i] for i in keep_c]
+        cl = cd_idx.loc[cells, "cluster_id"].astype(int).to_numpy()
+        # genes × clusters mean matrix
+        cl_nums = sorted(set(cl.tolist()))
+        cl_nums = [c for c in cl_nums if c in uniq]
+        cols = []
+        for c in cl_nums:
+            m = cl == c
+            if int(m.sum()) < 1:
+                continue
+            cols.append(np.asarray(sub[:, m].mean(axis=1)).ravel())
+        if len(cols) < 2:
+            best_ord = cl_nums if cl_nums else uniq
+        else:
+            mean_mat = np.column_stack(cols)  # genes × clusters
+            # R: dist(scale(t(mat))) → clusters × genes, column-scale, euclidean
+            profiles = mean_mat.T.astype(np.float64)
+            # scale columns (features) like R scale()
+            mu = profiles.mean(axis=0)
+            sd = profiles.std(axis=0, ddof=1)
+            sd = np.where(sd < 1e-8, 1.0, sd)
+            profiles = (profiles - mu) / sd
+            metric = str(dist_method).lower()
+            if metric != "euclidean":
+                raise ValueError("Only dist_method='euclidean' is implemented in iCellPy.")
+            # hclust complete
+            method = str(clust_method).lower()
+            if method != "complete":
+                # linkage supports complete; map common names
+                pass
+            Z = linkage(profiles, method=method if method in {
+                "single", "complete", "average", "weighted", "centroid", "median", "ward"
+            } else "complete")
+            order = leaves_list(Z)
+            best_ord = [cl_nums[i] for i in order]
+
+    # map old → new 1..K along BestOrd (+ leftovers)
+    new_map = {int(old): i + 1 for i, old in enumerate(best_ord)}
+    leftover = [u for u in uniq if u not in new_map]
+    for j, old_lab in enumerate(leftover):
+        new_map[int(old_lab)] = len(best_ord) + j + 1
+    new_id = np.array([new_map[int(v)] for v in old_i], dtype=int)
+    cd["cluster_id"] = new_id
     obj.cell_data = cd
     persist_cell_data(obj)
+
+    cl_dir = obj.root / "metadata" / "clustering"
+    cl_dir.mkdir(parents=True, exist_ok=True)
+    write_tsv(
+        pd.DataFrame({"cell_id": cd["cell_id"].astype(str), "cluster_id": new_id.astype(str)}),
+        cl_dir / f"{modality}_cluster_id.tsv",
+    )
+    log_cmd(obj, "clust_ord", f"order={' -> '.join(map(str, best_ord))}")
     return reload(obj)

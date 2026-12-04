@@ -139,9 +139,12 @@ def cell_filter(
     max_genes: float = np.inf,
     min_umis: float = 0,
     max_umis: float = np.inf,
+    max_doublet_score: float | None = None,
+    remove_called_doublets: bool = False,
     filter_by_cell_id: Sequence[str] | None = None,
     keep_cell_id: Sequence[str] | None = None,
 ) -> SodaObject:
+    """Filter cells by QC (+ optional doublet gates; iCellR2 ``cell.filter``)."""
     obj = as_obj(x)
     clock = ToolClock.start(obj, "cell_filter")
     cd = obj.cell_data.copy()
@@ -151,6 +154,23 @@ def cell_filter(
         cd = cd.copy()
         cd["cell_id"] = cd.index.astype(str)
 
+    if filter_by_cell_id is not None and keep_cell_id is not None:
+        raise ValueError("Set only one of 'filter_by_cell_id' or 'keep_cell_id'.")
+
+    # Optional doublet gates — auto-merge sidecar TSV when columns missing
+    remove_called_doublets = bool(remove_called_doublets)
+    use_score_gate = max_doublet_score is not None
+    if use_score_gate or remove_called_doublets:
+        need_score = use_score_gate and "doublet.score" not in cd.columns
+        need_call = remove_called_doublets and "doublet" not in cd.columns
+        if need_score or need_call:
+            from .doublets import ensure_doublet_cols
+
+            obj, loaded, _path = ensure_doublet_cols(obj, persist=True)
+            cd = obj.cell_data.copy()
+            if "cell_id" not in cd.columns:
+                cd["cell_id"] = cd.index.astype(str)
+
     mask = pd.Series(True, index=cd.index)
     if "mito.percent" in cd.columns:
         mask &= (cd["mito.percent"] >= min_mito) & (cd["mito.percent"] <= max_mito)
@@ -158,6 +178,30 @@ def cell_filter(
         mask &= (cd["nGenes"] >= min_genes) & (cd["nGenes"] <= max_genes)
     if "UMIs" in cd.columns:
         mask &= (cd["UMIs"] >= min_umis) & (cd["UMIs"] <= max_umis)
+
+    if use_score_gate:
+        thr = float(max_doublet_score)
+        if not np.isfinite(thr):
+            raise ValueError("'max_doublet_score' must be a finite numeric when not None.")
+        if "doublet.score" not in cd.columns:
+            raise ValueError(
+                "cell_data$doublet.score is missing and metadata/qc/doublets.tsv "
+                "was not found. Run run_doublets() first before filtering with "
+                "max_doublet_score."
+            )
+        scores = pd.to_numeric(cd["doublet.score"], errors="coerce")
+        mask &= scores.notna() & (scores <= thr)
+
+    if remove_called_doublets:
+        if "doublet" not in cd.columns:
+            raise ValueError(
+                "cell_data$doublet is missing and metadata/qc/doublets.tsv "
+                "was not found. Run run_doublets() first before "
+                "remove_called_doublets=True."
+            )
+        calls = cd["doublet"].astype(str).str.strip().str.lower()
+        mask &= calls != "doublet"
+
     if filter_by_cell_id is not None:
         drop = set(map(str, filter_by_cell_id))
         mask &= ~cd["cell_id"].astype(str).isin(drop)
@@ -188,6 +232,8 @@ def cell_filter(
             "max_mito": max_mito,
             "min_genes": min_genes,
             "min_umis": min_umis,
+            "max_doublet_score": max_doublet_score,
+            "remove_called_doublets": remove_called_doublets,
         },
         outputs={
             "Kept IDs": str((filt / "kept_cell_ids.tsv").resolve()),
