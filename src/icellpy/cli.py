@@ -136,8 +136,10 @@ Command:
 
   QC / normalize / features
          qc.stats          QC metrics into SODA cell metadata
+         run.doublets      artificial-pair doublet scores (i.doublets alias)
+         doublets.plot     2x2 doublet diagnostics
          stats.plot        QC stats plots (png/html)
-         cell.filter       filter cells by mito / genes / UMIs
+         cell.filter       filter cells by mito / genes / UMIs / doublets
          down.sample       downsample cells by group
          hto.anno          annotate hashtag oligos (HTO)
          hto.demux         filter + split HTO singlets (use iCellR2)
@@ -417,6 +419,115 @@ def _cmd_stats_plot(args: list[str]) -> int:
     return 0
 
 
+def _cmd_run_doublets(args: list[str]) -> int:
+    opts = _parse(
+        args,
+        {
+            "modality": "rna",
+            "assay.name": "counts",
+            "expected.doublet.rate": 0.05,
+            "sim.doublet.ratio": 1,
+            "n.neighbors": 30,
+            "npcs": 30,
+            "n.features": 2000,
+            "method": "auto",
+            "pairing": "random",
+            "scale.factor": 10000,
+            "sketch": False,
+            "sketch.cells": 50000,
+            "seed": 1,
+            "chunk.size": 200000,
+            "knn.chunk": 50000,
+            "update.object": True,
+        },
+    )
+    if _want_help(opts):
+        print(
+            "Usage:   icellpy run.doublets -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -expected.doublet.rate F  default 0.05\n"
+            "  -sim.doublet.ratio F      default 1\n"
+            "  -n.neighbors INT          default 30\n"
+            "  -npcs INT                 default 30\n"
+            "  -n.features INT           default 2000\n"
+            "  -method STR               auto|gene.model|base.mean.rank|features\n"
+            "  -pairing STR              random|abundance\n"
+            "  -scale.factor F           default 10000\n"
+            "  -sketch BOOL              default FALSE (HVG ranking only)\n"
+            "  -sketch.cells INT         default 50000\n"
+            "  -seed INT                 default 1\n"
+            "Alias: i.doublets\n"
+        )
+        return 0
+    from .doublets import run_doublets
+
+    sketch_cells = _flag1(opts, "sketch.cells", 50000)
+    if str(sketch_cells).strip().lower() in {"null", "none", "inf", "all"}:
+        sketch_cells = None
+    else:
+        sketch_cells = _as_int(sketch_cells, 50000)
+    print(
+        run_doublets(
+            _require_soda(opts),
+            modality=_flag1(opts, "modality", "rna"),
+            assay_name=_flag1(opts, "assay.name", "counts"),
+            expected_doublet_rate=_as_float(_flag1(opts, "expected.doublet.rate", 0.05), 0.05),
+            sim_doublet_ratio=_as_float(_flag1(opts, "sim.doublet.ratio", 1), 1.0),
+            n_neighbors=_as_int(_flag1(opts, "n.neighbors", 30), 30),
+            npcs=_as_int(_flag1(opts, "npcs", 30), 30),
+            n_features=_as_int(_flag1(opts, "n.features", 2000), 2000),
+            method=_flag1(opts, "method", "auto"),
+            pairing=_flag1(opts, "pairing", "random"),
+            scale_factor=_as_float(_flag1(opts, "scale.factor", 10000), 1e4),
+            sketch=_as_bool(_flag(opts, "sketch"), False),
+            sketch_cells=sketch_cells,
+            chunk_size=_as_int(_flag1(opts, "chunk.size", 200000), 200000),
+            knn_chunk=_as_int(_flag1(opts, "knn.chunk", 50000), 50000),
+            seed=_as_int(_flag1(opts, "seed", 1), 1),
+            update_object=_as_bool(_flag(opts, "update.object"), True),
+        )
+    )
+    return 0
+
+
+def _cmd_doublets_plot(args: list[str]) -> int:
+    opts = _parse(
+        args,
+        {
+            "out.name": "doublets_plot",
+            "format": "png",
+            "group.by": "condition_id",
+            "width": 12,
+            "height": 10,
+            "dpi": 300,
+        },
+    )
+    if _want_help(opts):
+        print(
+            "Usage:   icellpy doublets.plot -soda PATH [options]\n\n"
+            "Options:\n"
+            "  -out.name STEM      default doublets_plot\n"
+            "  -format STR         png|pdf|svg|html (default png)\n"
+            "  -group.by STR       default condition_id\n"
+        )
+        return 0
+    from .plots import doublets_plot
+
+    fmt = _flag1(opts, "format", "png")
+    formats = [x.strip() for x in str(fmt).split(",") if x.strip()]
+    out = doublets_plot(
+        _require_soda(opts),
+        out_name=_flag1(opts, "out.name", "doublets_plot"),
+        format=formats if len(formats) > 1 else formats[0],
+        group_by=_flag1(opts, "group.by", "condition_id"),
+        width=_as_float(_flag1(opts, "width", 12), 12.0),
+        height=_as_float(_flag1(opts, "height", 10), 10.0),
+        dpi=_as_int(_flag1(opts, "dpi", 300), 300),
+    )
+    print(out)
+    return 0
+
+
 def _cmd_cell_filter(args: list[str]) -> int:
     opts = _parse(args, {"max.mito": 0.1, "min.genes": 200, "min.umis": 500})
     if _want_help(opts):
@@ -426,16 +537,25 @@ def _cmd_cell_filter(args: list[str]) -> int:
             "  -max.mito FLOAT     default 0.1\n"
             "  -min.genes INT      default 200\n"
             "  -min.umis INT       default 500\n"
+            "  -max.doublet.score N   optional upper bound on doublet.score\n"
+            "  -remove.called.doublets BOOL  drop called doublets (default FALSE)\n"
         )
         return 0
     from .qc import cell_filter
 
+    max_dbl = _flag1(opts, "max.doublet.score", None)
+    if max_dbl is not None and str(max_dbl).strip().lower() in {"null", "none", ""}:
+        max_dbl = None
+    elif max_dbl is not None:
+        max_dbl = _as_float(max_dbl, None)
     print(
         cell_filter(
             _require_soda(opts),
             max_mito=_as_float(_flag1(opts, "max.mito", 0.1), 0.1),
             min_genes=_as_int(_flag1(opts, "min.genes", 200), 200),
             min_umis=_as_int(_flag1(opts, "min.umis", 500), 500),
+            max_doublet_score=max_dbl,
+            remove_called_doublets=_as_bool(_flag(opts, "remove.called.doublets"), False),
         )
     )
     return 0
@@ -1012,10 +1132,10 @@ def _cmd_gene_plot(args: list[str]) -> int:
         print(
             "Usage:   icellpy gene.plot -soda PATH -gene G1,G2 [options]\n\n"
             "Options:\n"
-            "  -gene STR           comma-separated genes\n"
-            "  -plot.type STR      scatter|violin|boxplot|barplot\n"
+            "  -gene STR           genes and/or meta:COL (comma-separated)\n"
+            "  -plot.type STR      scatter|violin|boxplot|barplot|umap|knetl|…\n"
             "  -reduction STR      umap|pca|knetl|aligned_umap|aligned_knetl|…\n"
-            "                      (default umap)\n"
+            "                      (default umap; ignored if plot.type is an embedding)\n"
             "  -out PATH\n"
         )
         return 0
@@ -1025,11 +1145,12 @@ def _cmd_gene_plot(args: list[str]) -> int:
     genes = [g.strip() for g in genes if g.strip()]
     if not genes:
         raise SystemExit("need -gene")
+    red = _flag1(opts, "reduction", None)
     print(
         gene_plot(
             _require_soda(opts),
             genes=genes,
-            reduction=_flag1(opts, "reduction", "umap"),
+            reduction=red,
             plot_type=_flag1(opts, "plot.type", "scatter"),
             out_file=_flag1(opts, "out", "gene_plot.png"),
         )
@@ -1546,6 +1667,12 @@ _HANDLERS: dict[str, Callable[[list[str]], int]] = {
     "make-obj": _cmd_make_obj,
     "qc.stats": _cmd_qc_stats,
     "qc-stats": _cmd_qc_stats,
+    "run.doublets": _cmd_run_doublets,
+    "run-doublets": _cmd_run_doublets,
+    "i.doublets": _cmd_run_doublets,
+    "i-doublets": _cmd_run_doublets,
+    "doublets.plot": _cmd_doublets_plot,
+    "doublets-plot": _cmd_doublets_plot,
     "stats.plot": _cmd_stats_plot,
     "stats-plot": _cmd_stats_plot,
     "cell.filter": _cmd_cell_filter,

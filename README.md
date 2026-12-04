@@ -3,25 +3,30 @@
 Python companion to **iCellR2**. Same **SODA** layout (HDF5 assays/embeddings, TSV tables, JSON meta). Part of a pipeline can run in R and part in Python on one archive.
 
 ```bash
-cd /Users/khodaa01/Downloads/Git/iCellR2/iCellPy
-python3 -m pip install -e ".[umap]" --user
+python3 -m pip install "icellpy[umap,knetl]"
+# or from a checkout:
+python3 -m pip install -e ".[umap,knetl]"
 ```
 
 ```python
 import icellpy as ic
 obj = ic.open_soda("project.soda")
 obj = ic.qc_stats(obj)
-obj = ic.cell_filter(obj, max_mito=0.1, min_genes=200)
+obj = ic.run_doublets(obj)          # artificial-pair doublet scores
+obj = ic.doublets_plot(obj, format="png")
+obj = ic.cell_filter(obj, max_mito=0.1, min_genes=200, remove_called_doublets=True)
 obj = ic.norm_data(obj, materialize=False)  # size factors only; or True for full data.h5
 obj = ic.gene_stats(obj)
 obj = ic.make_gene_model(obj)
-obj = ic.run_pca(obj)  # caches HVG sparse under cache/<modality>/
+obj = ic.run_pca(obj)
 obj = ic.run_umap(obj)
 obj = ic.iclust(obj)  # same as run_clustering(...)
+obj = ic.clust_ord(obj)  # order clusters on gene.model HVGs
 obj = ic.find_markers(obj)
+ic.gene_plot(obj, genes=["meta:doublet.score"], plot_type="umap")
 ic.cluster_plot(obj)
 ```
 
 SODA allows `.json` / `.h5` / `.parquet` / `.tsv` / `.txt` / `.log` / `.info` (no `.rds`).
 
-Demo: `python3 ../icellpy_demo/test.py`
+CLI mirrors iCellR2 dotted command names (`icellpy run.doublets -soda PATH`, `icellpy gene.plot -gene meta:nGenes`, …).
