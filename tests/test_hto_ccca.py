@@ -109,6 +109,6 @@ def test_iba_ccca(tmp_path: Path):
 def test_version_and_cli():
     from icellpy.cli import _HANDLERS
 
-    assert ic.__version__ == "0.3.1"
+    assert ic.__version__ == "0.3.2"
     for name in ("hto.anno", "hto.demux", "iba"):
         assert name in _HANDLERS

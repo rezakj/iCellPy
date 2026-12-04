@@ -166,4 +166,4 @@ def test_cli_handlers_registered():
         "gene.plot",
     ):
         assert name in _HANDLERS
-    assert ic.__version__ == "0.3.1"
+    assert ic.__version__ == "0.3.2"

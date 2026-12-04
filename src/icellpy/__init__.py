@@ -62,7 +62,7 @@ from .qc import cell_filter, down_sample, qc_stats
 from .soda import SodaObject, open_soda
 from .soda_utils import install_cli, refresh_soda, validate_soda
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 __all__ = [
     # core
