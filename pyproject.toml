@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "icellpy"
 version = "0.3.2"
-description = "Large-scale single-cell analysis with on-disk SODA archives (Python companion to iCellR2). Docs: https://rezakj.github.io/iCellR2/ — PyPI: https://pypi.org/project/icellpy/"
+description = "Large-scale single-cell analysis with on-disk SODA archives (Python companion to iCellR). Docs: https://rezakj.github.io/iCellR2/ — PyPI: https://pypi.org/project/icellpy/"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "GPL-3.0-or-later" }

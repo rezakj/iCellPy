@@ -1,4 +1,4 @@
-"""iCellPy — single-cell analysis with SODA archives (iCellR2 companion)."""
+"""iCellPy — single-cell analysis with SODA archives (iCellR companion)."""
 
 from .aggregation import data_aggregation
 from .cluster import (

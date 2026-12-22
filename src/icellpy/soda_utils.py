@@ -199,7 +199,7 @@ Single Omics Data Archive (SODA).
 
 Open in R:
 ```r
-library(iCellR2)
+library(iCellR)
 obj <- open.soda("{root.name}")
 ```
 
@@ -249,7 +249,7 @@ h1{{font-size:1.4rem}} .muted{{color:#64748b}} code{{background:#f1f5f9;padding:
 obj = ic.open_soda("{root.name}")
 
 # R
-library(iCellR2)
+library(iCellR)
 obj &lt;- open.soda("{root.name}")</pre>
 </div>
 <div class="card">

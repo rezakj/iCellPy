@@ -1,6 +1,6 @@
 # iCellPy
 
-Python companion to **iCellR2**. Same **SODA** layout (HDF5 assays/embeddings, TSV tables, JSON meta). Part of a pipeline can run in R and part in Python on one archive.
+Python companion to **iCellR** 2.0.33. Same **SODA** layout (HDF5 assays/embeddings, TSV tables, JSON meta). Part of a pipeline can run in R and part in Python on one archive.
 
 ## Links
 
@@ -39,4 +39,4 @@ ic.cluster_plot(obj)
 
 SODA allows `.json` / `.h5` / `.parquet` / `.tsv` / `.txt` / `.log` / `.info` (no `.rds`).
 
-CLI mirrors iCellR2 dotted command names (`icellpy run.doublets -soda PATH`, `icellpy gene.plot -gene meta:nGenes`, …).
+CLI mirrors iCellR dotted command names (`icellpy run.doublets -soda PATH`, `icellpy gene.plot -gene meta:nGenes`, …).
