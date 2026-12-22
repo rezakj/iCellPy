@@ -1,11 +1,11 @@
 # iCellPy
 
-Python companion to **iCellR** 2.0.33. Same **SODA** layout (HDF5 assays/embeddings, TSV tables, JSON meta). Part of a pipeline can run in R and part in Python on one archive.
+Python companion to **iCellR** 2.0.35. Same **SODA** layout (HDF5 assays/embeddings, TSV tables, JSON meta). Part of a pipeline can run in R and part in Python on one archive.
 
 ## Links
 
 - PyPI: https://pypi.org/project/icellpy/
-- Docs / dashboard: https://rezakj.github.io/iCellR2/
+- Docs / dashboard: https://rezakj.github.io/iCellR/
 - Source: https://github.com/rezakj/iCellPy
 
 ## Install
